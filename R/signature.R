@@ -1,12 +1,9 @@
-signature_xpath <- paste(
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)[LEFT_ASSIGN/preceding-sibling::expr[count(*)=1]/SYMBOL[text() = '{token_quote}' and @line1 <= {row}]]/expr[FUNCTION|OP-LAMBDA]",
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)[EQ_ASSIGN/preceding-sibling::expr[count(*)=1]/SYMBOL[text() = '{token_quote}' and @line1 <= {row}]]/expr[FUNCTION|OP-LAMBDA]",
-    sep = "|")
+signature_xpath <- "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)[(LEFT_ASSIGN | EQ_ASSIGN)/preceding-sibling::expr[count(*)=1]/SYMBOL[text() = '{token_quote}' and @line1 <= {row}]]/expr[FUNCTION or OP-LAMBDA]"
 
 #' Format local function arguments without reparsing the function body
 #' @noRd
 local_function_signature <- function(document, node, symbol) {
-    closing <- xml_find_first(node, "OP-RIGHT-PAREN")
+    closing <- xml_find_first_(node, "OP-RIGHT-PAREN")
     text <- get_range_text(document$content,
         line1 = as.integer(xml_attr(node, "line1")),
         col1 = as.integer(xml_attr(node, "col1")),

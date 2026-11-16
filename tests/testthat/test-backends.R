@@ -229,7 +229,7 @@ test_that("formatting cancels obsolete configuration once and respects modes", {
     fixture <- backend_fixture()
     local_backend_settings(formatting_backend = fake_backend(), backend_options = list())
     enqueue_formatting(fixture$self, 1L, fixture$uri, fixture$document, list(tabSize = 2L))
-    old_task <- fixture$self$formatting_task_manager$.__enclos_env__$private$pending_tasks$get("1")
+    old_task <- fixture$self$formatting_task_manager$.__enclos_env__$private$pending_tasks$get(request_id_key(1L))
     workspace_did_change_configuration(fixture$self, list(settings = list(formatting_backend = "air")))
     expect_equal(fixture$self$deliveries[[1L]]$error$code, -32800L)
     old_task$.__enclos_env__$private$callback(list())
@@ -315,6 +315,87 @@ test_that("lintr R configs and GitHub locations invalidate idle diagnostics with
         normalizePath(paste0(github_config, ".R"), winslash = "/"))
 })
 
+test_that("remote lintr buffers use their owning workspace configuration", {
+    skip_if_not_installed("lintr", "3.3.0.1")
+    server_root <- withr::local_tempdir()
+    withr::local_dir(server_root)
+    original_directory <- getwd()
+    withr::local_options(lintr.linter_file = ".lintr", lintr.linters = NULL)
+    writeLines("linters: list()", file.path(server_root, ".lintr"))
+    fixture <- backend_fixture(c("long_name <- 1", ""))
+    root <- fixture$workspace$root
+    config <- file.path(root, ".lintr")
+    writeLines("linters: list(object_length_linter(5L))", config)
+    local_backend_settings(diagnostics_backend = "lintr", backend_options = list())
+
+    for (uri in c(path_to_uri(file.path(root, "client-only", "source.R")), "untitled:remote")) {
+        request <- backend_request("diagnostics", uri, fixture$document, fixture$workspace)
+        expect_equal(request$working_directory, root)
+        expect_true(normalizePath(config, winslash = "/") %in%
+                request$signature$configuration$paths)
+        diagnostics <- run_backend(request)
+        expect_length(diagnostics, 1L)
+        expect_equal(diagnostics[[1L]]$code, "object_length_linter")
+        expect_identical(getwd(), original_directory)
+    }
+
+    writeLines("linters: list()", config)
+    changed <- backend_request("diagnostics", request$uri, fixture$document, fixture$workspace)
+    expect_false(identical(changed$signature, request$signature))
+    expect_length(run_backend(changed), 0L)
+    fixture$workspace$root <- file.path(root, "unavailable-workspace")
+    fallback <- backend_request("diagnostics", request$uri, fixture$document, fixture$workspace)
+    expect_equal(fallback$working_directory, getwd())
+    expect_length(run_backend(fallback), 0L)
+})
+
+test_that("lintr cache and idle polling track first save and deletion without text edits", {
+    skip_if_not_installed("lintr", "3.3.0.1")
+    fixture <- backend_fixture(c("value = 1", ""))
+    root <- fixture$workspace$root
+    withr::local_dir(root)
+    withr::local_options(lintr.linter_file = ".lintr", lintr.linters = NULL)
+    local_backend_settings(diagnostics_backend = "lintr", formatting_backend = fake_backend(),
+        backend_options = list(), diagnostics = TRUE, diagnostics_cache_ttl = 60)
+    writeLines(c("linters: list(assignment_linter())", "exclusions: list('new.R')"),
+        file.path(root, ".lintr"))
+    path <- file.path(root, "new.R")
+    fixture$uri <- path_to_uri(path)
+    fixture$document$uri <- fixture$uri
+    fixture$workspace$documents$clear()
+    fixture$workspace$documents$set(fixture$uri, fixture$document)
+    complete <- function(task) {
+        request <- task$.__enclos_env__$private$args$request
+        diagnostics <- run_backend(request)
+        task$.__enclos_env__$private$callback(diagnostics)
+        diagnostics
+    }
+
+    initial <- diagnostics_task(fixture$self, fixture$uri, fixture$document)
+    expect_length(complete(initial), 1L)
+    expect_equal(fixture$workspace$diagnostics_cache$size(), 1L)
+    writeLines(fixture$document$content, path)
+    saved <- diagnostics_task(fixture$self, fixture$uri, fixture$document)
+    expect_s3_class(saved, "Task")
+    if (is.null(saved)) return(invisible(NULL))
+    expect_length(complete(saved), 0L)
+    expect_length(tail(fixture$self$deliveries, 1L)[[1L]]$params$diagnostics, 0L)
+
+    request <- saved$.__enclos_env__$private$args$request
+    writeLines("different disk text", path)
+    unchanged <- backend_request("diagnostics", fixture$uri, fixture$document, fixture$workspace)
+    expect_identical(unchanged$signature, request$signature)
+    unlink(path)
+    poll_backend_configuration(fixture$self, force = TRUE)
+    expect_true(fixture$self$diagnostics_task_manager$has_work())
+    expect_equal(fixture$workspace$diagnostics_cache$size(), 0L)
+    pending <- fixture$self$diagnostics_task_manager$.__enclos_env__$private$pending_tasks$get(fixture$uri)
+    expect_s3_class(pending, "Task")
+    expect_length(complete(pending), 1L)
+    expect_equal(tail(fixture$self$deliveries, 1L)[[1L]]$params$diagnostics[[1L]]$code,
+        "assignment_linter")
+})
+
 test_that("missing backends report availability once without disabling language features", {
     fixture <- backend_fixture()
     local_backend_settings(diagnostics_backend = "jarl", backend_options = list(
@@ -388,10 +469,44 @@ test_that("configuration watches are registered only for capable clients", {
 
 test_that("CLI byte ranges use exact UTF-8 input and UTF-16 positions", {
     content <- c('"\U0001f600\u00e9"', "value")
+    index <- backend_byte_index(content)
     expect_equal(backend_byte_range(content, c(1, 7)), range(position(0L, 1L), position(0L, 4L)))
     expect_equal(backend_byte_range(content, c(9, 14)), range(position(1L, 0L), position(1L, 5L)))
+    expect_equal(backend_byte_range(content, c(1, 7), index), range(position(0L, 1L), position(0L, 4L)))
+    expect_equal(backend_byte_range(content, c(9, 14), index), range(position(1L, 0L), position(1L, 5L)))
+    expect_equal(backend_byte_range(content, c(8, 9), index), range(position(0L, 5L), position(1L, 0L)))
+    expect_equal(backend_byte_range(content, c(14, 14), index), range(position(1L, 5L), position(1L, 5L)))
     expect_error(backend_byte_range(content, c(2, 5)), "splits a UTF-8")
     expect_error(backend_byte_range(content, c(0, 99)), "invalid byte range")
+    expect_error(backend_byte_range(content, c(2, 5), index), "splits a UTF-8")
+    expect_error(backend_byte_range(content, c(0, 99), index), "invalid byte range")
+})
+
+test_that("Jarl shares a byte index across findings and syntax errors", {
+    fixture <- backend_fixture(c('"\U0001f600"', "x"))
+    local_backend_settings(diagnostics_backend = "jarl", backend_options = list())
+    request <- backend_request("diagnostics", fixture$uri, fixture$document, fixture$workspace)
+    result <- list(status = 255L, stderr = "", stdout = paste0(
+        '{"diagnostics":[{"range":[1,5],"message":{"name":"rule","body":"finding"}},',
+        '{"range":[7,8],"message":{"name":"rule","body":"second"}}],',
+        '"errors":[{"syntax_errors":[{"range":[0,1],"message":"syntax"}]}]}'))
+    calls <- 0L
+    native_index <- backend_byte_index
+    testthat::local_mocked_bindings(backend_cli_run = function(...) result,
+        backend_byte_index = function(content) {
+            calls <<- calls + 1L
+            native_index(content)
+        }, .package = "languageserver")
+    diagnostics <- jarl_diagnostics(request)
+    expect_identical(calls, 1L)
+    expect_equal(lapply(diagnostics, "[[", "range"), list(
+        range(position(0L, 1L), position(0L, 3L)),
+        range(position(1L, 0L), position(1L, 1L)),
+        range(position(0L, 0L), position(0L, 1L))))
+    calls <- 0L
+    result <- list(status = 0L, stderr = "", stdout = '{"diagnostics":[],"errors":[]}')
+    expect_identical(jarl_diagnostics(request), list())
+    expect_identical(calls, 0L)
 })
 
 test_that("Jarl parses findings, syntax errors and excluded buffers distinctly", {

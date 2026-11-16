@@ -38,6 +38,66 @@ quote_completion_name <- function(name) {
     if (identical(make.names(name), name)) name else encodeString(name, quote = "`")
 }
 
+completion_source_name <- function(name) {
+    # Source indexes retain backticks and escapes; namespace names are already
+    # decoded and must not pass through this conversion.
+    if (!startsWith(name, "`")) return(name)
+    tryCatch({
+        symbol <- str2lang(name)
+        if (is.symbol(symbol)) as.character(symbol) else name
+    }, error = function(e) name)
+}
+
+completion_source_names <- function(names) {
+    vapply(names, completion_source_name, character(1L), USE.NAMES = FALSE)
+}
+
+completion_matching_names <- function(items) {
+    vapply(items, function(item) {
+        if (is.null(item$data$matching_name)) item$label else item$data$matching_name
+    }, character(1L))
+}
+
+completion_label_details_enabled <- function(capabilities) {
+    isTRUE(lsp_settings$get("completion_label_details")) &&
+        isTRUE(capabilities$completionItem$labelDetailsSupport)
+}
+
+completion_label_details_resolve_enabled <- function(capabilities) {
+    completion_label_details_enabled(capabilities) &&
+        "labelDetails" %in% capabilities$completionItem$resolveSupport$properties
+}
+
+completion_item_label_details <- function(item, signature = NULL, tip = NULL, description = NULL) {
+    suffix <- tip$suffix
+    if (!is.null(signature)) {
+        signature <- trimws(signature, which = "right")
+        name <- if (startsWith(signature, paste0(item$label, "("))) {
+            item$label
+        } else {
+            name <- if (is.null(item$data$matching_name)) item$label else item$data$matching_name
+            if (!is.null(item$data$uri)) name <- completion_source_name(name)
+            quote_completion_name(name)
+        }
+        suffix <- substring(signature, nchar(name) + 1L)
+    }
+    if (is.null(description)) description <- if (!is.null(signature)) "static" else tip$certainty
+    item$labelDetails <- list(detail = suffix, description = description)
+    if (is.null(suffix)) item$labelDetails$detail <- NULL
+    if (is.null(description)) item$labelDetails$description <- NULL
+    item
+}
+
+completion_context_data <- function(items, uri, document, point) {
+    for (i in seq_along(items)) {
+        if (!isTRUE(items[[i]]$data$type %in% c("function", "nonfunction", "scope"))) next
+        items[[i]]$data$context_uri <- uri
+        items[[i]]$data$completion_position <- point
+        items[[i]]$data$completion_version <- document$version
+    }
+    items
+}
+
 escape_completion_snippet <- function(text) {
     text <- gsub("\\", "\\\\", text, fixed = TRUE)
     text <- gsub("$", "\\$", text, fixed = TRUE)
@@ -186,29 +246,33 @@ extract_default_values <- function(default_expr) {
         return(NULL)
     }
     
-    # If it's a call to c(), extract the arguments
-    if (is.call(default_expr) && length(default_expr) > 1) {
-        func_name <- as.character(default_expr[[1]])
-        
-        if (identical(func_name, "c")) {
-            # Extract all arguments to c()
-            values <- character(0)
-            for (i in seq(2, length(default_expr))) {
-                arg <- default_expr[[i]]
-                # Only handle character literals
-                if (is.character(arg)) {
-                    values <- c(values, arg)
-                } else if (is.call(arg) && as.character(arg[[1]]) %in% c("I")) {
-                    # Handle I("value")
-                    if (length(arg) > 1 && is.character(arg[[2]])) {
-                        values <- c(values, arg[[2]])
-                    }
-                }
-            }
-            if (length(values) > 0) {
-                return(values)
+    literal_call <- function(expr, name) {
+        if (!is.call(expr)) return(FALSE)
+        head <- expr[[1L]]
+        if (is.symbol(head)) return(identical(as.character(head), name))
+        # Namespace-qualified calls have a language object as their head.
+        # Recognize only the base helpers and never evaluate other callees.
+        is.call(head) && length(head) == 3L &&
+            identical(head[[1L]], quote(`::`)) &&
+            identical(head[[2L]], quote(base)) && identical(head[[3L]], as.name(name))
+    }
+    if (literal_call(default_expr, "c") && length(default_expr) > 1L) {
+        # Language objects use pairlists; repeated [[i]] also walks/copies the
+        # argument chain. Convert once and collect literals before flattening.
+        args <- as.list(default_expr)[-1L]
+        values <- vector("list", length(args))
+        for (i in seq_along(args)) {
+            if (identical(args[[i]], quote(expr = ))) next
+            arg <- args[[i]]
+            if (is.character(arg)) {
+                values[[i]] <- arg
+            } else if (literal_call(arg, "I") && length(arg) == 2L &&
+                    !identical(arg[[2L]], quote(expr = )) && is.character(arg[[2L]])) {
+                values[[i]] <- arg[[2L]]
             }
         }
+        values <- unlist(values, use.names = FALSE)
+        if (length(values)) return(values)
     }
     
     # If it's a simple string, return it
@@ -247,9 +311,11 @@ argument_value_completion <- function(workspace, funct, package, arg_name, token
     
     default_value <- formals_list[[arg_name]]
     
-    # Extract possible values from the default
-    values <- extract_default_values(default_value)
-    
+    argument_value_items(extract_default_values(default_value), funct, package,
+        arg_name, token, uri)
+}
+
+argument_value_items <- function(values, funct, package, arg_name, token, uri) {
     if (is.null(values) || length(values) == 0) {
         return(list())
     }
@@ -264,7 +330,7 @@ argument_value_completion <- function(workspace, funct, package, arg_name, token
             kind = CompletionItemKind$Value,
             detail = paste0("value for ", arg_name),
             sortText = paste0(sort_prefixes$arg, value),
-            insertText = sprintf('"%s"', value),
+            insertText = encodeString(value, quote = "\""),
             insertTextFormat = InsertTextFormat$PlainText,
             data = list(
                 type = "argument_value",
@@ -300,24 +366,13 @@ arg_value_completion <- function(uri, workspace, document, point, token, funct, 
     
     # Get all parameters with character vector defaults
     param_names <- names(formals_list)
-    all_completions <- list()
-    
-    for (param_name in param_names) {
-        values <- extract_default_values(formals_list[[param_name]])
-        if (!is.null(values) && length(values) > 0) {
-            # Filter values that match the current token
-            matching_values <- values[match_with(values, token)]
-            if (length(matching_values) > 0) {
-                # Generate completions for this parameter
-                param_completions <- argument_value_completion(
-                    workspace, funct, package_for_call, param_name, token,
-                    exported_only, formals_list, uri = uri)
-                all_completions <- c(all_completions, param_completions)
-            }
-        }
-    }
-    
-    all_completions
+    if (is.null(param_names)) return(list())
+    all_completions <- lapply(seq_along(formals_list), function(i) {
+        argument_value_items(extract_default_values(formals_list[[i]]),
+            funct, package_for_call, param_names[[i]], token, uri)
+    })
+    items <- unlist(all_completions, recursive = FALSE, use.names = FALSE)
+    if (length(items)) items else list()
 }
 
 #' Complete a function argument
@@ -351,7 +406,7 @@ arg_completion <- function(uri, workspace, point, token, funct, package = NULL, 
             if (length(all_defs)) {
                 last_def <- all_defs[[length(all_defs)]]
                 func_line1 <- as.integer(xml_attr(last_def, "line1"))
-                args <- xml_text(xml_find_all(last_def, "SYMBOL_FORMALS"))
+                args <- xml_text(xml_find_all_(last_def, "SYMBOL_FORMALS"))
                 token_args <- args[match_with(args, token)]
                 token_data <- list(
                     type = "parameter",
@@ -391,13 +446,15 @@ arg_completion <- function(uri, workspace, point, token, funct, package = NULL, 
     completions <- .mapply(function(arg, sort_text) {
         # XML formals already include source backticks; namespace formals do not.
         inserted <- if (is.null(token_data$uri)) quote_completion_name(arg) else arg
+        data <- token_data
+        if (!is.null(data$uri)) data$matching_name <- completion_source_name(arg)
         list(label = arg,
             kind = CompletionItemKind$Variable,
             detail = "parameter",
             sortText = sort_text,
             insertText = paste0(inserted, " = "),
             insertTextFormat = InsertTextFormat$PlainText,
-            data = token_data
+            data = data
         )
     }, list(token_args, sprintf("%s%03d", sort_prefixes$arg, seq_along(token_args))), NULL)
 
@@ -499,21 +556,21 @@ imported_object_completion <- function(workspace, token, snippet_support) {
 
 #' Select the best completion candidates without constructing completion items
 #' @noRd
-completion_select_indices <- function(labels, sort_text, token, limit) {
-    if (length(labels) <= limit) {
-        return(seq_along(labels))
+completion_select_indices <- function(matching_names, sort_text, token, limit) {
+    if (length(matching_names) <= limit) {
+        return(seq_along(matching_names))
     }
     selected <- .Call(
         "completion_select_c",
         PACKAGE = "languageserver",
-        labels,
+        matching_names,
         sort_text,
         token,
         as.integer(limit)
     )
     if (is.null(selected)) {
         candidate_order <- order(
-            !startsWith(labels, token), sort_text, method = "radix")
+            !startsWith(matching_names, token), sort_text, method = "radix")
         selected <- candidate_order[seq_len(limit)]
     }
     selected
@@ -717,17 +774,17 @@ workspace_completion <- function(workspace, token,
 }
 
 scope_completion_symbols_xpath <- paste(
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)[self::FUNCTION or self::OP-LAMBDA]/following-sibling::SYMBOL_FORMALS",
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/LEFT_ASSIGN[not(following-sibling::expr/*[self::FUNCTION or self::OP-LAMBDA])]/preceding-sibling::expr[count(*)=1]/SYMBOL",
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/RIGHT_ASSIGN[not(preceding-sibling::expr/*[self::FUNCTION or self::OP-LAMBDA])]/following-sibling::expr[count(*)=1]/SYMBOL",
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/EQ_ASSIGN[not(following-sibling::expr/*[self::FUNCTION or self::OP-LAMBDA])]/preceding-sibling::expr[count(*)=1]/SYMBOL",
+    "(FUNCTION | OP-LAMBDA)/following-sibling::SYMBOL_FORMALS",
+    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/LEFT_ASSIGN[not(following-sibling::expr[FUNCTION or OP-LAMBDA])]/preceding-sibling::expr[count(*)=1]/SYMBOL",
+    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/RIGHT_ASSIGN[not(preceding-sibling::expr[FUNCTION or OP-LAMBDA])]/following-sibling::expr[count(*)=1]/SYMBOL",
+    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/EQ_ASSIGN[not(following-sibling::expr[FUNCTION or OP-LAMBDA])]/preceding-sibling::expr[count(*)=1]/SYMBOL",
     "forcond/SYMBOL",
     sep = "|")
 
 scope_completion_functs_xpath <- paste(
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/LEFT_ASSIGN[following-sibling::expr/*[self::FUNCTION or self::OP-LAMBDA]]/preceding-sibling::expr[count(*)=1]/SYMBOL",
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/RIGHT_ASSIGN[preceding-sibling::expr/*[self::FUNCTION or self::OP-LAMBDA]]/following-sibling::expr[count(*)=1]/SYMBOL",
-    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/EQ_ASSIGN[following-sibling::expr/*[self::FUNCTION or self::OP-LAMBDA]]/preceding-sibling::expr[count(*)=1]/SYMBOL",
+    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/LEFT_ASSIGN[following-sibling::expr[FUNCTION or OP-LAMBDA]]/preceding-sibling::expr[count(*)=1]/SYMBOL",
+    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/RIGHT_ASSIGN[preceding-sibling::expr[FUNCTION or OP-LAMBDA]]/following-sibling::expr[count(*)=1]/SYMBOL",
+    "(* | descendant-or-self::expr | descendant-or-self::expr_or_assign_or_help)/EQ_ASSIGN[following-sibling::expr[FUNCTION or OP-LAMBDA]]/preceding-sibling::expr[count(*)=1]/SYMBOL",
     sep = "|")
 
 #' Complete bindings supplied by the enclosing execution context
@@ -741,10 +798,7 @@ context_scope_completion <- function(uri, workspace, token, point,
     if (!is.null(member_cursor(document, point))) return(list())
     semantic <- document$parse_data$semantic_data
     col <- document$to_lsp_position(point$row, point$col)$character
-    excluded <- semantic$lines == point$row & semantic$cols <= col &
-        ((semantic$types == SemanticTokenTypes$comment & semantic$cols + semantic$lengths >= col) |
-                (semantic$types == SemanticTokenTypes$string & semantic$cols + semantic$lengths > col))
-    if (any(excluded)) return(list())
+    if (semantic_in_comment_or_string(semantic, point$row, col)) return(list())
     token_data <- completion_token(document, point)
     if (!is.null(token_data$package) || token_data$accessor %in% c("$", "@")) return(list())
     start <- token_data$range$start$col
@@ -861,7 +915,7 @@ scope_completion <- function(uri, workspace, token, point,
 
         in_lexical_scope <- function(nodes) {
             vapply(nodes, function(node) {
-                scope <- xml_find_first(node, "ancestor::expr[FUNCTION or OP-LAMBDA][1]")
+                scope <- xml_find_first_(node, "ancestor::expr[FUNCTION or OP-LAMBDA][1]")
                 if (inherits(scope, "xml_missing")) return(TRUE)
                 contains_point(list(
                     line1 = as.integer(xml_attr(scope, "line1")),
@@ -871,13 +925,13 @@ scope_completion <- function(uri, workspace, token, point,
                 ))
             }, logical(1L))
         }
-        scope_symbol_nodes <- xml_find_all(enclosing_scopes,
+        scope_symbol_nodes <- xml_find_all_(enclosing_scopes,
             scope_completion_symbols_xpath)
         scope_symbol_nodes <- scope_symbol_nodes[in_lexical_scope(scope_symbol_nodes)]
         scope_symbol_names <- xml_text(scope_symbol_nodes)
         scope_symbol_lines <- as.integer(xml_attr(scope_symbol_nodes, "line1"))
 
-        scope_funct_nodes <- xml_find_all(enclosing_scopes,
+        scope_funct_nodes <- xml_find_all_(enclosing_scopes,
             scope_completion_functs_xpath)
         scope_funct_nodes <- scope_funct_nodes[in_lexical_scope(scope_funct_nodes)]
         scope_funct_names <- xml_text(scope_funct_nodes)
@@ -901,20 +955,15 @@ scope_completion <- function(uri, workspace, token, point,
     scope_funct_lines <- scope_funct_lines[scope_funct_selector]
 
     candidate_names <- c(scope_symbol_names, scope_funct_names)
+    candidate_matching_names <- completion_source_names(candidate_names)
     context_completions <- context_scope_completion(
         uri, workspace, token, point, snippet_support, limit, candidate_names)
     context <- attr(context_completions, "member_context")
-    normalize_names <- function(names) {
-        vapply(names, function(name) {
-            if (!startsWith(name, "`")) return(name)
-            tryCatch(as.character(str2lang(name)), error = function(e) name)
-        }, character(1L))
-    }
     # Drop enclosing candidates hidden by the method context. For source
     # locals, use the final lexical value to choose the function/field item;
     # this also removes duplicates when a local changes an outer binding kind.
     keep_source <- function(names, functions) {
-        vapply(normalize_names(names), function(name) {
+        vapply(completion_source_names(names), function(name) {
             if (name %in% context$value$context_bindings) return(FALSE)
             value <- context$value$fields[[name]]
             if (!is.null(value$binding_cache)) {
@@ -940,7 +989,7 @@ scope_completion <- function(uri, workspace, token, point,
     keep <- integer()
     if (is.null(context$value)) {
         truncated <- length(pending) > limit
-        keep <- completion_select_indices(candidate_names, candidate_names, token, limit)
+        keep <- completion_select_indices(candidate_matching_names, candidate_names, token, limit)
     } else {
         target <- limit + 1L
         ranked <- FALSE
@@ -953,7 +1002,8 @@ scope_completion <- function(uri, workspace, token, point,
                 selected
             } else {
                 names <- candidate_names[pending]
-                pending[completion_select_indices(names, names, token, target - length(keep))]
+                matching_names <- candidate_matching_names[pending]
+                pending[completion_select_indices(matching_names, names, token, target - length(keep))]
             }
             functions <- batch > symbol_count
             visible <- logical(length(batch))
@@ -965,14 +1015,16 @@ scope_completion <- function(uri, workspace, token, point,
                 # long run of hidden candidates cannot trigger repeated sorts.
                 pending <- pending[!pending %in% batch]
                 names <- candidate_names[pending]
-                pending <- pending[order(!startsWith(names, token), names, method = "radix")]
+                matching_names <- candidate_matching_names[pending]
+                pending <- pending[order(!startsWith(matching_names, token), names, method = "radix")]
                 ranked <- TRUE
             }
         }
         truncated <- length(keep) > limit
         if (truncated) {
             names <- candidate_names[keep]
-            keep <- keep[completion_select_indices(names, names, token, limit)]
+            matching_names <- candidate_matching_names[keep]
+            keep <- keep[completion_select_indices(matching_names, names, token, limit)]
         }
     }
     symbol_keep <- keep[keep <= symbol_count]
@@ -990,7 +1042,8 @@ scope_completion <- function(uri, workspace, token, point,
             data = list(
                 type = "nonfunction",
                 uri = uri,
-                line = line
+                line = line,
+                matching_name = completion_source_name(symbol)
             )
         )
     }, list(scope_symbol_names, scope_symbol_lines), NULL)
@@ -1007,7 +1060,8 @@ scope_completion <- function(uri, workspace, token, point,
                 data = list(
                     type = "function",
                     uri = uri,
-                    line = line
+                    line = line,
+                    matching_name = completion_source_name(symbol)
                 )
             )
         }, list(scope_funct_names, scope_funct_lines), NULL)
@@ -1021,7 +1075,8 @@ scope_completion <- function(uri, workspace, token, point,
                 data = list(
                     type = "function",
                     uri = uri,
-                    line = line
+                    line = line,
+                    matching_name = completion_source_name(symbol)
                 )
             )
         }, list(scope_funct_names, scope_funct_lines), NULL)
@@ -1041,9 +1096,9 @@ scope_completion <- function(uri, workspace, token, point,
     truncated <- truncated || isTRUE(attr(context_completions, "truncated")) ||
         length(completions) > limit
     if (length(completions) > limit) {
-        labels <- vapply(completions, `[[`, character(1L), "label")
+        matching_names <- completion_matching_names(completions)
         sort_text <- vapply(completions, `[[`, character(1L), "sortText")
-        completions <- completions[completion_select_indices(labels, sort_text, token, limit)]
+        completions <- completions[completion_select_indices(matching_names, sort_text, token, limit)]
     }
     if (truncated) {
         attr(completions, "truncated") <- TRUE
@@ -1070,22 +1125,23 @@ token_completion <- function(uri, workspace, token, exclude = NULL, limit = Inf)
 
         token_quote <- xml_single_quote(token)
 
-        symbols <- xml_text(xml_find_all(
+        symbols <- xml_text(xml_find_all_(
             xdoc,
             glue(
-                "//*[
-                    (self::SYMBOL[preceding-sibling::OP-DOLLAR] or self::SYMBOL_SUB) and
-                    starts-with(text(),'{token_quote}')]",
+                "//SYMBOL[preceding-sibling::OP-DOLLAR and starts-with(text(),'{token_quote}')] |
+                //SYMBOL_SUB[starts-with(text(),'{token_quote}')]",
                 token_quote = token_quote
             )
         ))
 
         if (nzchar(token)) {
-            symbols <- c(symbols, xml_text(xml_find_all(
+            symbols <- c(symbols, xml_text(xml_find_all_(
                 xdoc,
                 glue(
-                    "//*[(self::SYMBOL or self::SYMBOL_SUB or self::SYMBOL_FORMALS or self::SYMBOL_FUNCTION_CALL) and
-                        starts-with(text(),'{token_quote}')]",
+                    "//SYMBOL[starts-with(text(),'{token_quote}')] |
+                    //SYMBOL_SUB[starts-with(text(),'{token_quote}')] |
+                    //SYMBOL_FORMALS[starts-with(text(),'{token_quote}')] |
+                    //SYMBOL_FUNCTION_CALL[starts-with(text(),'{token_quote}')]",
                     token_quote = token_quote
                 )
             )))
@@ -1150,23 +1206,30 @@ completion_has_call_parens <- function(document, token_result) {
 
 #' Collect ordinary global declarations without evaluating source or function bodies
 #' @noRd
-completion_global_outline <- function(parsed) {
+completion_global_outline <- function(parsed, previews = FALSE) {
     bindings <- new.env(hash = TRUE, parent = emptyenv())
     controls <- c("{", "(", "if", "for", "while", "repeat", "system.time", "try", "tryCatch",
         "withCallingHandlers", "withRestarts", "allowInterrupts", "suspendInterrupts",
         "suppressPackageStartupMessages", "suppressMessages", "suppressWarnings")
-    walk <- function(expr, ref = NULL) {
+    walk <- function(expr, ref = NULL, uncertain = FALSE) {
         if (is.expression(expr) || is.list(expr)) {
             refs <- attr(expr, "srcref")
-            for (i in seq_along(expr)) walk(expr[[i]], if (length(refs) >= i) refs[[i]] else ref)
+            for (i in seq_along(expr)) walk(expr[[i]], if (length(refs) >= i) refs[[i]] else ref, uncertain)
         } else if (is_simple_call(expr)) {
             head <- if (is.symbol(expr[[1L]])) as.character(expr[[1L]]) else fun_string(expr[[1L]])
             if (head %in% c("<-", "=")) {
                 if (length(expr) == 3L && is.symbol(expr[[2L]])) {
                     name <- as.character(expr[[2L]])
-                    assign(name, list(name = name, function_kind = member_head(expr[[3L]], "function"),
-                            line = if (is.null(ref)) 1L else ref[[1L]]), envir = bindings)
-                    walk(expr[[3L]], ref)
+                    binding <- list(name = name, function_kind = member_head(expr[[3L]], "function"),
+                        line = if (is.null(ref)) 1L else ref[[1L]])
+                    if (previews) {
+                        binding$column <- if (is.null(ref)) 1L else ref[[5L]]
+                        binding$uncertain <- uncertain
+                        if (!uncertain && !is.call(expr[[3L]]) && !is.symbol(expr[[3L]]) &&
+                                !is.object(expr[[3L]])) binding$value <- member_literal(expr[[3L]])
+                    }
+                    assign(name, binding, envir = bindings)
+                    walk(expr[[3L]], ref, uncertain)
                 }
             } else if (head %in% controls) {
                 if (head == "for" && is.symbol(expr[[2L]])) {
@@ -1178,7 +1241,8 @@ completion_global_outline <- function(parsed) {
                 refs <- attr(expr, "srcref")
                 for (i in seq_along(children)) {
                     if (!identical(children[[i]], quote(expr = ))) {
-                        walk(children[[i]], if (length(refs) >= i + 1L) refs[[i + 1L]] else ref)
+                        walk(children[[i]], if (length(refs) >= i + 1L) refs[[i + 1L]] else ref,
+                            uncertain || !head %in% c("{", "("))
                     }
                 }
             }
@@ -1191,9 +1255,10 @@ completion_global_outline <- function(parsed) {
 
 #' Build only lexical completion facts from the current buffer
 #' @noRd
-completion_outline <- function(document) {
+completion_outline <- function(document, label_details = FALSE) {
     cached <- document$completion_outline
-    if (!is.null(cached) && identical(cached$version, document$version)) return(cached$data)
+    if (!is.null(cached) && identical(cached$version, document$version) &&
+            identical(cached$label_details, label_details)) return(cached$data)
     # Bound synchronous work to the open buffer, independently of workspace
     # size. Larger or incomplete buffers retain the queued current-parse path.
     result <- NULL
@@ -1207,12 +1272,22 @@ completion_outline <- function(document) {
             contexts <- c("R6Class", member_s7_intrinsics, "with", "within", "local", "evalq",
                 "assign", "delayedAssign", "makeActiveBinding")
             if (!any(data$token == "SYMBOL_FUNCTION_CALL" & data$text %in% contexts)) {
-                result <- tryCatch(list(completion_data = completion_parse_data(data, syntax_parse_data(data)),
-                        globals = completion_global_outline(parsed), sources = index_source_specs(parsed)), error = function(e) NULL)
+                result <- tryCatch({
+                    syntax <- syntax_parse_data(data)
+                    outline <- list(completion_data = completion_parse_data(data, syntax),
+                        globals = completion_global_outline(parsed, label_details), sources = index_source_specs(parsed))
+                    if (label_details) {
+                        outline$version <- document$version
+                        outline$inline_outline <- TRUE
+                        outline$syntax_data <- syntax
+                        outline$navigation_data <- navigation_parse_data(syntax)
+                    }
+                    outline
+                }, error = function(e) NULL)
             }
         }
     }
-    document$completion_outline <- list(version = document$version, data = result)
+    document$completion_outline <- list(version = document$version, label_details = label_details, data = result)
     result
 }
 
@@ -1227,7 +1302,8 @@ basic_name_completion_reply <- function(id, workspace, document, point, capabili
     if (!is.null(member_cursor(document, point)) ||
             !is.null(member_call_location(document, point, symbols = TRUE))) return(NULL)
     if (is.null(workspace$namespaces)) return(NULL)
-    outline <- completion_outline(document)
+    inline <- completion_label_details_enabled(capabilities)
+    outline <- completion_outline(document, inline)
     if (is.null(outline)) return(NULL)
     if (isTRUE(workspace$index$enabled) && length(outline$sources)) return(NULL)
     # The first response must contain current local declarations: clients do
@@ -1235,6 +1311,7 @@ basic_name_completion_reply <- function(id, workspace, document, point, capabili
     loaded <- loadedNamespaces()
     ready <- list(loaded_packages = intersect(workspace$startup_packages, loaded),
         imported_objects = collections::dict(),
+        namespaces = workspace$namespaces, member_metadata = workspace$member_metadata,
         get_namespace = function(package) workspace$namespaces$get(package, NULL),
         get_parse_data = function(...) outline)
     snippets <- isTRUE(capabilities$completionItem$snippetSupport) && lsp_settings$get("snippet_support")
@@ -1270,9 +1347,44 @@ basic_name_completion_reply <- function(id, workspace, document, point, capabili
     packages <- Filter(function(item) !item$label %in% local_names, packages)
     items <- c(locals, packages)
     if (!length(items)) return(NULL)
-    labels <- vapply(items, `[[`, "", "label")
+    matching_names <- completion_matching_names(items)
     sort_text <- vapply(items, `[[`, "", "sortText")
-    items <- items[completion_select_indices(labels, sort_text, token$token, limit)]
+    items <- items[completion_select_indices(matching_names, sort_text, token$token, limit)]
+    if (inline) {
+        names <- completion_matching_names(items)
+        syntax <- outline$syntax_data
+        for (i in seq_along(items)) {
+            if (!identical(items[[i]]$data$uri, document$uri)) next
+            name <- completion_source_name(names[[i]])
+            row <- navigation_definitions(outline, point$row + 1L, point$col + 1L, name, last = TRUE)
+            if (!length(row) || !row || syntax$token[[row]] == "SYMBOL_FORMALS") next
+            record <- match(row, outline$navigation_data$node, nomatch = 0L)
+            name_row <- if (record) outline$navigation_data$name[[record]] else row
+            assignment <- if (record) row else syntax$parent_row[[syntax$parent_row[[row]]]]
+            binding <- outline$globals[[name]]
+            uncertain <- isTRUE(binding$uncertain) && binding$line == syntax$line1[[name_row]]
+            parent <- syntax$parent_row[[assignment]]
+            while (parent && !uncertain) {
+                tokens <- syntax$token[syntax_children(syntax, parent)]
+                if (any(tokens %in% c("FUNCTION", "OP-LAMBDA"))) break
+                uncertain <- any(tokens %in% c("IF", "FOR", "WHILE", "REPEAT"))
+                parent <- syntax$parent_row[[parent]]
+            }
+            if (uncertain) next
+            function_row <- navigation_definitions(outline, point$row + 1L, point$col + 1L,
+                name, mode = "signature", last = TRUE)
+            if (length(function_row) && function_row && syntax$parent_row[[function_row]] == assignment) {
+                items[[i]]$data$signature <- navigation_signature(document, outline, function_row, quote_completion_name(name))
+            } else {
+                if (!is.null(binding$value) && binding$line == syntax$line1[[name_row]] &&
+                        binding$column == syntax$col1[[name_row]]) {
+                    items[[i]]$data$tip <- member_completion_tip(binding$value)
+                }
+            }
+        }
+        items <- completion_symbol_info(document$uri, ready, document, point, token, items, parse_data = outline)
+    }
+    items <- completion_context_data(items, document$uri, document, point)
     Response$new(id, result = list(isIncomplete = TRUE, items = unname(items)))
 }
 
@@ -1296,7 +1408,7 @@ completion_reply <- function(id, uri, workspace, document, point, capabilities) 
     nmax <- lsp_settings$get("max_completions")
     if (isTRUE(lsp_settings$get("member_completion"))) {
         members <- tryCatch(member_completion(uri, workspace, document, point,
-            snippet_support, nmax), error = function(e) {
+                snippet_support, nmax, completion_label_details_enabled(capabilities)), error = function(e) {
                 logger$info("static member completion:", e)
                 NULL
             })
@@ -1384,10 +1496,10 @@ completion_reply <- function(id, uri, workspace, document, point, capabilities) 
 
     if (providers_incomplete || init_count > nmax) {
         isIncomplete <- TRUE
-        label_text <- vapply(completions, "[[", character(1), "label")
+        matching_names <- completion_matching_names(completions)
         sort_text <- vapply(completions, "[[", character(1), "sortText")
         selected <- completion_select_indices(
-            label_text, sort_text, token, nmax)
+            matching_names, sort_text, token, nmax)
         completions <- completions[selected]
     } else {
         isIncomplete <- FALSE
@@ -1415,6 +1527,12 @@ completion_reply <- function(id, uri, workspace, document, point, capabilities) 
         })
     }
 
+    completions <- completion_context_data(completions, uri, document, point)
+    if (completion_label_details_enabled(capabilities)) {
+        completions <- completion_symbol_info(uri, workspace, document, point, token_result, completions,
+            resolved = member_context)
+    }
+
     t1 <- Sys.time()
 
     logger$info("completions: ", list(
@@ -1437,15 +1555,29 @@ completion_reply <- function(id, uri, workspace, document, point, capabilities) 
 #' @noRd
 completion_item_resolve_reply <- function(id, workspace, params, capabilities) {
     resolved <- FALSE
+    initial_label_details <- params$labelDetails
+    if (isTRUE(params$data$type %in% c("function", "nonfunction", "scope")) &&
+            !is.null(params$data$completion_position) && !is.null(workspace$documents)) {
+        document <- workspace$documents$get(params$data$context_uri, NULL)
+        package <- params$data$package
+        package_symbol <- !is.null(package) && !package %in% c("", WORKSPACE)
+        if (!is.null(document) && identical(document$version, params$data$completion_version) &&
+                (package_symbol || identical(document$version, document$parse_data$version))) {
+            point <- params$data$completion_position
+            params <- completion_symbol_info(params$data$context_uri, workspace, document, point,
+                completion_token(document, point), list(params))[[1L]]
+        }
+    }
     if (is.null(params$data) || is.null(params$data$type)) {
     } else {
         if (params$data$type == "s3_parameter") {
             params <- s3_resolve_parameter(workspace, params)
             resolved <- TRUE
         } else if (params$data$type == "member") {
-            if (isTRUE(capabilities$completionItem$labelDetailsSupport) &&
-                    !is.null(params$data$signature) && is.null(params$data$parameter)) params$labelDetails <- list(
-                detail = substring(params$data$signature, nchar(params$label) + 1L))
+            if (completion_label_details_resolve_enabled(capabilities) &&
+                    !is.null(params$data$signature) && is.null(params$data$parameter) &&
+                    is.null(params$labelDetails$detail)) params$labelDetails$detail <-
+                substring(params$data$signature, nchar(quote_completion_name(params$label)) + 1L)
             if (!is.null(params$data$package) && is.character(params$data$function_id) &&
                     length(params$data$function_id) == 1L && !is.na(params$data$function_id)) {
                 doc <- workspace$get_documentation(params$data$function_id,
@@ -1489,16 +1621,15 @@ completion_item_resolve_reply <- function(id, workspace, params, capabilities) {
                 }
             }
         } else if (params$data$type %in% c("constant", "function", "nonfunction", "lazydata")) {
-            if (isTRUE(capabilities$completionItem$labelDetailsSupport)) {
+            if (completion_label_details_resolve_enabled(capabilities) && is.null(params$labelDetails$detail) &&
+                    is.null(params$data$completion_position)) {
                 if (params$data$type == "function") {
                     sig <- call_with_optional_uri(
                         workspace$get_signature,
                         params$label, params$data$package,
                         uri = params$data$context_uri)
                     if (!is.null(sig)) {
-                        params$labelDetails <- list(
-                            detail = substr(sig, nchar(params$label) + 1, nchar(sig))
-                        )
+                        params <- completion_item_label_details(params, signature = sig)
                     }
                 }
             }
@@ -1535,6 +1666,7 @@ completion_item_resolve_reply <- function(id, workspace, params, capabilities) {
         }
     }
 
+    if (!completion_label_details_resolve_enabled(capabilities)) params$labelDetails <- initial_label_details
     params$data <- NULL
     Response$new(
         id,

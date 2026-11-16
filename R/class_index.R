@@ -2,8 +2,24 @@ class_index_key <- function(type, name) paste(type, name, sep = "\r")
 
 # Parser XML has no namespaces. xml2's default namespace discovery walks the
 # whole document for every local query, turning class extraction quadratic.
-class_xml_first <- function(node, xpath) xml_find_first(node, xpath, ns = character())
-class_xml_all <- function(node, xpath) xml_find_all(node, xpath, ns = character())
+class_xml_first <- function(node, xpath) xml_find_first_(node, xpath)
+class_xml_all <- function(node, xpath) xml_find_all_(node, xpath)
+
+#' Decode inert class names and member names using R literal syntax
+#' @noRd
+class_token_text <- function(text) {
+    quoted <- grep("^[\"'`]|^[rR][\"']", text)
+    if (!length(quoted)) return(text)
+    spellings <- unique(text[quoted])
+    decoded <- vapply(spellings, function(value) {
+        literal <- tryCatch(str2lang(value), error = function(e) NULL)
+        if (is.symbol(literal)) as.character(literal)
+        else if (is.character(literal) && length(literal) == 1L) literal
+        else value
+    }, character(1L), USE.NAMES = FALSE)
+    text[quoted] <- decoded[match(text[quoted], spellings)]
+    text
+}
 
 # Match inert argument indices, retaining each value's original XML location.
 # This gives class providers R's named/positional matching without evaluating
@@ -31,9 +47,8 @@ class_xml_arguments <- function(node) {
     if (native || isTRUE(magrittr)) {
         lhs <- class_xml_first(operator, "preceding-sibling::expr[1]")
         placeholder <- vapply(arguments, function(argument) {
-            leaf <- class_xml_first(argument, if (native) "self::expr[count(*) = 1]/PLACEHOLDER" else
-                    "self::expr[count(*) = 1]/SYMBOL[text() = '.']")
-            length(leaf) > 0L
+            isTRUE(xml_find_lgl_(argument, if (native) "boolean(PLACEHOLDER[parent::expr[count(*) = 1]])" else
+                    "boolean(SYMBOL[text() = '.' and parent::expr[count(*) = 1]])"))
         }, logical(1L))
         if (any(placeholder)) arguments[placeholder] <- list(lhs)
         else arguments <- c(list(lhs), arguments)
@@ -68,11 +83,11 @@ class_xml_index <- function(xdoc) {
     functions <- c("R6Class", "setClass", "setRefClass", "setMethod")
     result <- stats::setNames(vector("list", length(functions)), functions)
     unquote <- function(node) {
-        if (length(node)) gsub('["\047`]', "", xml_text(node)) else character()
+        if (length(node)) class_token_text(xml_text(node)) else character()
     }
     for (fun in functions) {
         calls <- class_xml_all(xdoc, paste0("//SYMBOL_FUNCTION_CALL[text() = '", fun,
-                "']/ancestor::expr[.//OP-LEFT-PAREN][1]"))
+                "']/ancestor::expr[OP-LEFT-PAREN][1]"))
         names <- parents <- vector("list", length(calls))
         for (i in seq_along(calls)) {
             call <- calls[[i]]
@@ -84,7 +99,7 @@ class_xml_index <- function(xdoc) {
                 param <- class_xml_argument(call, "inherit")
                 symbol <- class_xml_first(param, "./SYMBOL | ./expr//SYMBOL")
                 if (length(symbol)) {
-                    parents[[i]] <- xml_text(symbol)
+                    parents[[i]] <- class_token_text(xml_text(symbol))
                 } else {
                     string <- class_xml_first(param, "./STR_CONST | ./expr//STR_CONST")
                     parents[[i]] <- unquote(if (length(string)) string else param)
@@ -92,12 +107,12 @@ class_xml_index <- function(xdoc) {
             } else {
                 names[[i]] <- if (fun == "setMethod") {
                     strings <- class_xml_all(class_xml_argument(call, "signature"), ".//STR_CONST")
-                    gsub('["\047`]', "", xml_text(strings))
+                    class_token_text(xml_text(strings))
                 } else {
                     unquote(class_xml_name(call))
                 }
                 param <- class_xml_argument(call, "contains")
-                parents[[i]] <- gsub('["\047`]', "", xml_text(class_xml_all(param, ".//STR_CONST")))
+                parents[[i]] <- class_token_text(xml_text(class_xml_all(param, ".//STR_CONST")))
             }
         }
         groups <- function(values) {
@@ -118,7 +133,7 @@ class_xml_calls <- function(xdoc, fun, name = NULL, parent = FALSE) {
     index <- attr(xdoc, "class_index", exact = TRUE)[[fun]]
     if (is.null(index)) {
         return(class_xml_all(xdoc, paste0("//SYMBOL_FUNCTION_CALL[text() = '", fun,
-                    "']/ancestor::expr[.//OP-LEFT-PAREN][1]")))
+                    "']/ancestor::expr[OP-LEFT-PAREN][1]")))
     }
     if (is.null(name)) return(index$calls)
     rows <- get0(name, envir = if (parent) index$parents else index$names,

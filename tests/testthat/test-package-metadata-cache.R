@@ -1,4 +1,6 @@
 test_that("Persistent package models survive reads and recover from corrupt cache files", {
+    # Starts subprocesses; too slow and timing-sensitive for CRAN machines.
+    skip_on_cran()
     directory <- withr::local_tempdir()
     withr::local_options(languageserver.package_cache_dir = directory)
     package_metadata_cache_server()
@@ -235,6 +237,8 @@ test_that("Function syntax validation reuses closures and refreshes replacements
 })
 
 test_that("Loaded namespace changes cannot poison models for another library", {
+    # Starts subprocesses; too slow and timing-sensitive for CRAN machines.
+    skip_on_cran()
     root <- withr::local_tempdir()
     withr::local_options(languageserver.package_cache_dir = file.path(root, "cache"))
     original <- .libPaths()
@@ -285,6 +289,8 @@ test_that("Loaded namespace changes cannot poison models for another library", {
         destination <- file.path(first_lib, package, "help", basename(source))
         stamp <- file.info(destination)$mtime
         expect_true(file.copy(source, destination, overwrite = TRUE))
+        # e.g. R builds with --enable-prebuilt-html.
+        if (is.na(stamp)) next
         Sys.setFileTime(destination, stamp)
     }
     expect_true(file.copy(file.path(second_lib, package, "Meta/Rd.rds"),
@@ -348,11 +354,15 @@ test_that("S3 catalogs reuse cached metadata and detect registry changes", {
     withr::local_options(languageserver.package_cache_dir = withr::local_tempdir())
     prepared <- character()
     prepare <- s3_prepare_namespace
-    testthat::local_mocked_bindings(s3_prepare_namespace = function(package) {
+    testthat::local_mocked_bindings(s3_prepare_namespace = function(package, identity = NULL) {
         prepared <<- c(prepared, package)
-        prepare(package)
+        prepare(package, identity = identity)
     }, .package = "languageserver")
     first <- s3_prepare_packages("datasets")
+    # s3_prepare_packages() turns any error raised while preparing a namespace
+    # into an `error` record, so check that nothing was swallowed.
+    expect_true("datasets" %in% names(first))
+    for (record in first) expect_null(record$error)
     initial_preparations <- length(prepared)
     prepared <- character()
     second <- s3_prepare_packages("datasets")
@@ -364,6 +374,7 @@ test_that("S3 catalogs reuse cached metadata and detect registry changes", {
     withr::defer(rm(list = method, envir = table))
     assign(method, function(x, ...) NULL, table)
     changed <- s3_prepare_packages("datasets")
+    for (record in changed) expect_null(record$error)
     expect_true(length(prepared) > 0L)
     expect_false(identical(changed$base$generation, first$base$generation))
     expect_true(paste0("base::", method) %in% names(changed$base$methods))

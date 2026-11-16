@@ -1,8 +1,8 @@
 Type: Package
 Package: languageserver
 Title: Language Server Protocol
-Version: 0.3.21
-Date: 2026-10-30
+Version: 0.3.22
+Date: 2026-11-15
 Authors@R: 
     c(person(given = "Randy",
              family = "Lai",
@@ -25,19 +25,24 @@ Imports: callr (>= 3.0.0), collections (>= 0.3.0), digest, fs (>=
         utils, xml2 (>= 1.2.2), xmlparsedata (>= 1.0.3)
 Suggests: covr (>= 3.4.0), lintr (>= 3.3.0-1), magrittr (>= 1.5),
         methods, mockery (>= 0.4.2), pacman, purrr (>= 0.3.3), testthat
-        (>= 2.1.0), withr (>= 2.3.0), rmarkdown (>= 2.0), S7, stats4,
+        (>= 3.3.0), withr (>= 2.3.0), rmarkdown (>= 2.0), S7, stats4,
         stringr, styler (>= 1.5.1)
 ByteCompile: yes
 Encoding: UTF-8
 NeedsCompilation: yes
 Config/testthat/edition: 3
 Config/testthat/parallel: true
+Config/testthat/start-first: hover, completion-arguments, formatting,
+        signature, folding, definition, completion-resolve, lintr,
+        completion-packages, rename, symbol, type-hierarchy,
+        startup-bundle-cache, completion-scope, completion, references,
+        link, workspace, s3-dispatch, selection
 Config/Needs/development: testthat, magrittr, mockery, purrr, withr,
         rmarkdown
 Config/roxygen2/version: 8.1.0
-Packaged: 2026-10-31 04:58:36 UTC; randylai
+Packaged: 2026-11-16 05:52:09 UTC; randylai
 Author: Randy Lai [aut, cre],
   Kun Ren [ctb]
 Maintainer: Randy Lai <randy.cs.lai@gmail.com>
 Repository: CRAN
-Date/Publication: 2026-10-31 05:20:02 UTC
+Date/Publication: 2026-11-16 08:20:02 UTC
