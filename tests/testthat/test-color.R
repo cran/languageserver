@@ -42,6 +42,21 @@ test_that("color presentations preserve opaque and translucent alpha", {
     expect_equal(translucent$result[[1L]]$label, "#ff000080")
 })
 
+test_that("document colors accept the case and spacing of R named colors", {
+    fixture <- provider_fixture(c('border <- "light grey"', 'fill <- "Light Goldenrod Yellow"',
+            'other <- c("sTEELbLUE", "TransParent", "not a color", r"(red)")'))
+    for (indexed in c(TRUE, FALSE)) {
+        if (!indexed) {
+            fixture$document$parse_data$range_data <- NULL
+            fixture$document$parse_data$colors_cache <- NULL
+        }
+        result <- document_color_reply(1L, fixture$uri, fixture$workspace, fixture$document)$result
+        expect_equal(lapply(result, "[[", "color"),
+            lapply(c("light grey", "Light Goldenrod Yellow", "sTEELbLUE"), get_color))
+        expect_equal(result[[2L]]$range, range(position(1L, 9L), position(1L, 31L)))
+    }
+})
+
 test_that("Document color works", {
     skip_on_cran()
     client <- language_client()
@@ -128,4 +143,51 @@ test_that("Document color works in Rmarkdown", {
     expect_equal(result[[5]]$range$start, list(line = 8, character = 53))
     expect_equal(result[[5]]$range$end, list(line = 8, character = 62))
     expect_equal(result[[5]]$color, get_color("#2a3b6af2"), tolerance = 1e-3)
+})
+
+test_that("settled R and retained Tree-sitter produce the same original literal color ranges", {
+    skip_if(getRversion() < "4.0.0", "Raw string literals require R 4.0")
+    lines <- c('x <- "😀";\tvalues <- c("red", "r\\145d", "#22aaff", r"(red)")',
+        'expr <- f("light goldenrod yellow")', 'other <- "multi', 'line"')
+    f <- provider_fixture(lines)
+    doc <- f$document
+    doc$did_open()
+    indexed <- f$document$parse_data$range_data$strings
+    settled <- color_query_document(doc, f$document$parse_data)
+    expect_identical(settled, indexed)
+    late <- document_color_reply(1L, f$uri, f$workspace, doc)$result
+    # Opening a document schedules the worker. A color request alone leaves
+    # the foreground tree cold. A different provider can make it available.
+    pending <- list(get_parse_data = function(...) NULL)
+    expect_null(document_color_reply(1L, f$uri, pending, doc))
+    selection_range_reply(1L, doc$uri, list(get_parse_data = function(...) NULL), doc,
+        list(list(row = 0L, col = 0L)))
+    expect_identical(color_query_document(doc, NULL), settled)
+    expect_identical(document_color_reply(2L, f$uri, pending, doc)$result, late)
+    doc$apply_content_changes(2L, list(list(range = range(position(1L, 11L), position(1L, 17L)), text = "navy")))
+    # An edited, dirty native tree cannot supply ranges for the old source.
+    expect_null(document_color_reply(3L, f$uri, pending, doc))
+    selection_range_reply(1L, doc$uri, list(get_parse_data = function(...) NULL), doc,
+        list(list(row = 0L, col = 0L)))
+    fresh <- provider_fixture(doc$content)
+    expect_identical(document_color_reply(4L, f$uri, pending, doc)$result,
+        document_color_reply(5L, fresh$uri, fresh$workspace, fresh$document)$result)
+    doc$did_close()
+    expect_null(document_color_reply(6L, f$uri, pending, doc))
+})
+
+test_that("pending document colors defer for R-invalid and literate source", {
+    for (lines in list(c('f <- function(x, x) "red"'), c('value <- "red"', 'bad <- "unterminated'))) {
+        doc <- Document$new("file:///colors.R", language = "r", version = 1L, content = lines)
+        doc$did_open()
+        selection_range_reply(1L, doc$uri, list(get_parse_data = function(...) NULL), doc,
+            list(list(row = 0L, col = 0L)))
+        expect_null(color_query_document(doc, NULL))
+    }
+    doc <- Document$new("file:///colors.qmd", language = "quarto", version = 1L,
+        content = c('outside "red"', '```{r}', 'value <- "red"', '```'))
+    doc$did_open()
+    selection_range_reply(1L, doc$uri, list(get_parse_data = function(...) NULL), doc,
+        list(list(row = 2L, col = 0L)))
+    expect_null(color_query_document(doc, NULL))
 })

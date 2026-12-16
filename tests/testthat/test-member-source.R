@@ -47,6 +47,49 @@ test_that("Scoped histories select the same statements as conservative backwards
     }
 })
 
+test_that("completed standalone blocks retain local members across writes and rebinding", {
+    content <- c("f <- function() {", "obj <- new.env()", "{", "  alias <- obj",
+        "  { alias$field <- list(first = 1L) }", "}", "original <- obj$field",
+        "{ obj <- list(second = 2L) }", "original$first", "{ obj$second }", "}")
+    f <- provider_fixture(content)
+    check <- function(row, field) {
+        at <- list(row = row, col = regexpr("$", content[[row + 1L]], fixed = TRUE)[[1L]])
+        value <- member_resolve_cursor(f$uri, f$workspace, f$document, at, member_cursor(f$document, at))$value
+        expect_identical(names(value$fields), field)
+    }
+    for (indexed in c(TRUE, FALSE)) {
+        if (!indexed) {
+            f$document$member_receivers$clear()
+            f$document$parse_data$member_data$items[[1L]]$source <- NULL
+        }
+        check(8L, "first")
+        check(9L, "second")
+    }
+})
+
+test_that("member requests select dependencies through sibling and nested blocks", {
+    code <- c("run <- function() {", "{", "  unused <- unneededPkg::make()",
+        "  obj <- list(visible = 1L)", "}", "{", "  value <- obj", "  { value$visible }",
+        "  value <- list(later = 2L)", "}", "}")
+    f <- provider_fixture(code)
+    at <- list(row = 7L, col = regexpr("$", code[[8L]], fixed = TRUE)[[1L]])
+    cursor <- member_cursor(f$document, at)
+    recovered <- member_recover_scope(f$document, at, cursor, f$document$parse_data$member_data)
+    reads <- member_source_names(recovered$parsed, recovered$source, recovered$path)
+    expect_true("obj" %in% reads)
+    expect_false("unneededPkg" %in% reads)
+    member <- member_resolve_cursor(f$uri, f$workspace, f$document, at, cursor)
+    expect_identical(names(member$value$fields), "visible")
+})
+
+test_that("Scoped dependencies follow field writes at the point of each read", {
+    statements <- c("x <- list()", "other <- list()", "other$skip <- 9", "x$first <- 5",
+        "value <- x$first", "x$second <- 8", "message(value)", "x <- list(fresh = 3)",
+        "x$third <- x$fresh", "x$third")
+    scope <- member_scope_index(parse(text = c("{", statements, "}"))[[1L]])
+    expect_identical(member_scope_slice(scope, 10L, "x"), c(1L, 4L, 5L, 7L, 8L, 9L, 10L))
+})
+
 test_that("Serialized source indexes preserve nested scopes, defaults and alias captures", {
     cases <- list(
         c("probe <- function() {", "x <- list(old = 1)", "read <- function() x",
@@ -157,4 +200,91 @@ test_that("Parse cache accounts for retained scope index environments", {
     cache$set("parse", value, additional_bytes = source$bytes)
     expect_true(cache$has("parse"))
     expect_equal(cache$bytes(), as.numeric(object.size(value)) + source$bytes)
+})
+
+test_that("Fresh unrelated member writes stay out of cursor inference", {
+    for (call in c("target$fun()", "target$fun(")) {
+        fixture <- provider_fixture(c("probe <- function() {", "scratch <- list()",
+                sprintf("scratch$m%d <- list(inner = list(value = 1))", seq_len(60L)),
+                "target <- list(fun = function(x, y) x + y)", call, "}"))
+        point <- list(row = fixture$document$nline - 2L, col = 10L)
+        result <- member_resolve_cursor(fixture$uri, fixture$workspace, fixture$document, point,
+            member_cursor(fixture$document, point), "fun")
+        expect_identical(names(result$value$function_expr[[2L]]), c("x", "y"))
+        expect_lt(20000L - result$budget$remaining, 20L)
+    }
+})
+
+test_that("Scope slicing preserves direct writes through local and inherited aliases", {
+    for (prefix in list(c("box <- new.env()", "alias <- box", "{"),
+            c("{", "box <- new.env()", "alias <- box"))) {
+        lines <- c("probe <- function() {", prefix, "alias$fun <- function(from_alias) NULL",
+            "box$fun()", "}", "}")
+        fixture <- provider_fixture(lines)
+        point <- list(row = match("box$fun()", lines) - 1L, col = 7L)
+        resolved <- member_resolve_cursor(fixture$uri, fixture$workspace, fixture$document,
+            point, member_cursor(fixture$document, point), "fun")
+        expect_identical(names(resolved$value$function_expr[[2L]]), "from_alias")
+    }
+})
+
+test_that("small recovered literate scopes are indexed on first member or S3 lookup", {
+    uri <- "file:///deferred-scope.qmd"
+    content <- c("```{r}", "small <- function() {", "  box <- list(alpha = 1L)", "  box$alpha", "}",
+        "large <- function(x) {", rep("  x <- x + 1L", 50L), "}", "```", "```{r}", "pkg::", "```")
+    doc <- Document$new(uri, version = 1L, content = content)
+    workspace <- provider_fixture("")$workspace
+    workspace$documents$set(uri, doc)
+    workspace$s3_metadata <- list(may_dispatch = function(name) FALSE)
+
+    accept <- function() {
+        parsed <- parse_document(uri, doc$content, is_rmarkdown = TRUE)
+        parsed$version <- doc$version
+        doc$update_parse_data(unserialize(serialize(parsed, NULL)))
+    }
+    accept()
+    items <- doc$parse_data$member_data$items
+    expect_true(items[[1L]]$deferred_source)
+    expect_null(items[[1L]]$source)
+    expect_false(is.null(items[[2L]]$source))
+    expect_null(doc$member_source_cache)
+
+    point <- list(row = 3L, col = 6L)
+    expect_true(s3_may_dispatch(workspace, doc, list(point = point, call = list(token = "unknown"))))
+    expect_equal(doc$member_source_cache$size(), 1L)
+    cached <- doc$member_source_cache$get("1")
+    hover <- function() member_hover_reply(1L, uri, workspace, doc,
+        member_hover_location(doc, list(row = 3L, col = 8L)))$result
+    expect_match(hover()$contents, "1L", fixed = TRUE)
+    expect_identical(member_item_source(doc, doc$parse_data$member_data, 1L), cached)
+
+    content[[3L]] <- "  box <- list(beta = 2L)"
+    content[[4L]] <- "  box$beta"
+    doc$set_content(2L, content)
+    expect_null(doc$member_source_cache)
+    accept()
+    cursor <- member_cursor(doc, point)
+    expect_identical(names(member_resolve_cursor(uri, workspace, doc, point, cursor)$value$fields), "beta")
+    expect_match(hover()$contents, "2L", fixed = TRUE)
+
+    content[content == "pkg::"] <- "pkg::run"
+    doc$set_content(3L, content)
+    accept()
+    expect_false(is.null(doc$parse_data$member_data$items[[1L]]$source))
+    expect_null(doc$member_source_cache)
+})
+
+test_that("document indexing checks just the possible accessor registration calls", {
+    content <- c("worker <- function(x, method) { method; x$a; x$b }",
+        "method(print, Counter) <- function(x) { x$a; x$b }",
+        "register <- function() base::registerS3method('$', 'Counter', accessor)")
+    original <- member_s7_accessor_registration
+    probed <- character()
+    testthat::local_mocked_bindings(member_s7_accessor_registration = function(node) {
+        probed <<- c(probed, s3_call_name(node[[1L]])$name)
+        original(node)
+    })
+    parsed <- parse_document("file:///accessor-index.R", content)
+    expect_true(parsed$member_data$accessor_registrations)
+    expect_identical(probed, c("method", "registerS3method"))
 })

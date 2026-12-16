@@ -13,12 +13,25 @@ minimal_install_dependencies <- function(installed, package = "languageserver") 
 }
 
 check_minimal_install <- function(source_path = ".") {
+    stopifnot(!"languageserver" %in% loadedNamespaces())
     source_path <- normalizePath(source_path, mustWork = TRUE)
     installed <- installed.packages()
+    # Use this checkout's requirements even when the installed server predates
+    # a dependency change. Dependencies themselves are copied from that library.
+    fields <- c("Depends", "Imports", "LinkingTo")
+    description <- read.dcf(file.path(source_path, "DESCRIPTION"), fields = fields)
+    for (field in intersect(fields, colnames(installed))) {
+        installed["languageserver", field] <- description[[1L, field]]
+    }
     dependencies <- minimal_install_dependencies(installed)
+    optional <- c("lintr", "styler", "roxygen2", "pkgload", "stringi")
+    stopifnot(!any(optional %in% dependencies))
     library <- tempfile("languageserver-minimal-")
     dir.create(library)
     on.exit(unlink(library, recursive = TRUE), add = TRUE)
+    workspace <- tempfile("minimal-workspace-")
+    dir.create(workspace)
+    on.exit(unlink(workspace, recursive = TRUE), add = TRUE)
     for (package in unique(dependencies)) {
         if (package %in% c("R", "languageserver")) next
         source <- find.package(package)
@@ -29,11 +42,12 @@ check_minimal_install <- function(source_path = ".") {
             stopifnot(file.symlink(source, target))
         }
     }
-    stopifnot(!any(c("lintr", "styler") %in% dependencies))
     old_library <- .libPaths()
     on.exit(.libPaths(old_library), add = TRUE)
     .libPaths(c(library, .Library), include.site = FALSE)
-    stopifnot(!requireNamespace("lintr", quietly = TRUE), !requireNamespace("styler", quietly = TRUE))
+    stopifnot(all(vapply(optional, function(package) {
+        !length(find.package(package, quiet = TRUE)) && !requireNamespace(package, quietly = TRUE)
+    }, logical(1L))))
     variables <- c("R_LIBS", "R_LIBS_USER", "R_LIBS_SITE", "R_PROFILE", "R_PROFILE_USER",
         "R_ENVIRON", "R_ENVIRON_USER")
     previous_environment <- Sys.getenv(variables, unset = NA_character_)
@@ -53,40 +67,131 @@ check_minimal_install <- function(source_path = ".") {
         stdout = "|", stderr = "|", error_on_status = TRUE)
     namespace <- loadNamespace("languageserver")
     stopifnot(identical(normalizePath(dirname(getNamespaceInfo(namespace, "path"))), normalizePath(library)))
+    path <- file.path(workspace, "unicode.R")
+    line <- paste0("# ", strrep("\u6e2c", 400L))
+    writeBin(charToRaw(enc2utf8(paste0(line, "\r\n"))), path)
+    stopifnot(identical(namespace$read_text_lines(path), line), namespace$is_text_file(path),
+        namespace$match_with("caf\u00e9", "\u00c9"), namespace$fuzzy_find("\u6e2c_test", "\u6e2ct"))
+    marked <- file.path(workspace, "marked.txt")
+    # UTF-32LE signature, U+6E2C, LF.
+    writeBin(as.raw(c(0xff, 0xfe, 0, 0, 0x2c, 0x6e, 0, 0, 0x0a, 0, 0, 0)), marked)
+    stopifnot(identical(namespace$read_text_lines(marked), "\u6e2c"))
+    stopifnot(is.null(namespace$roxygen2_namespace()))
+    comments <- c("#' Local documentation marker", "#' @param x The input marker")
+    fallback <- "Local documentation marker  \n@param x The input marker"
+    owner <- new.env(parent = emptyenv())
+    stopifnot(identical(namespace$analysis_documentation(owner, comments), fallback))
+    cache <- owner$analysis_caches[["source-documentation"]]$values
+    cached <- namespace$analysis_cache_get(cache, digest::digest(comments, algo = "xxhash64"))
+    stopifnot(cached$hit, identical(cached$value, fallback),
+        identical(namespace$analysis_documentation(owner, comments), fallback),
+        is.null(namespace$analysis_documentation(owner, character())))
+    server <- paste0("stopifnot(!requireNamespace('stringi', quietly = TRUE), ",
+        "!requireNamespace('roxygen2', quietly = TRUE), ",
+        "!requireNamespace('pkgload', quietly = TRUE)); languageserver::run()")
     client <- namespace$LanguageClient$new(file.path(R.home("bin"), "R"),
-        c("--no-echo", "--vanilla", "-e", "languageserver::run()"))
+        c("--no-echo", "--vanilla", "-e", server))
     on.exit({
         if (client$process$is_alive()) client$process$kill_tree()
     }, add = TRUE)
-    wait <- function(done) {
-        deadline <- Sys.time() + 20
-        while (!done() && Sys.time() < deadline) {
-            data <- client$fetch(blocking = TRUE, timeout = 1)
-            if (!is.null(data)) client$handle_raw(data)
-        }
-        stopifnot(done())
+    stderr <- character()
+    wait <- function(done, operation, timeout = 20) {
+        deadline <- proc.time()[["elapsed"]] + timeout
+        tryCatch({
+            while (!done()) {
+                stderr <<- tail(c(stderr, client$process$read_error_lines()), 20L)
+                remaining <- deadline - proc.time()[["elapsed"]]
+                if (remaining <= 0) stop(sprintf("timed out after %s seconds", timeout))
+                data <- client$fetch(blocking = TRUE, timeout = min(1, remaining))
+                if (!is.null(data)) client$handle_raw(data)
+            }
+        }, error = function(e) {
+            details <- tail(c(stderr, client$process$read_error_lines()), 20L)
+            stop(paste(c(sprintf("%s: %s", operation, conditionMessage(e)), details), collapse = "\n"),
+                call. = FALSE)
+        })
     }
-    request <- function(method, params) {
+    request <- function(method, params, timeout = 20) {
         response <- NULL
         client$deliver(client$request(method, params), callback = function(self, result, error = NULL) {
             response <<- list(result = result, error = error)
         })
-        wait(function() !is.null(response))
+        wait(function() !is.null(response), method, timeout)
         response
     }
-    client$start(working_dir = tempdir())
-    wait(function() !is.null(client$ServerCapabilities))
+    # Cold startup may build the package metadata bundles before responding.
+    # Capture initialize errors through the same callback as other requests.
+    params <- list(rootUri = namespace$path_to_uri(workspace),
+        capabilities = structure(list(), names = character()))
+    init <- request("initialize", params, timeout = 60)
+    if (!is.null(init$error)) stop("initialize failed: ", init$error$message, call. = FALSE)
+    stopifnot(!is.null(init$result$capabilities))
     client$deliver(namespace$Notification$new("initialized"))
     client$deliver(namespace$Notification$new("workspace/didChangeConfiguration",
             list(settings = list(diagnostics = FALSE))))
-    uri <- namespace$path_to_uri(file.path(tempdir(), "minimal-buffer.R"))
+    uri <- namespace$path_to_uri(file.path(workspace, "minimal-buffer.R"))
+    content <- c(comments, "hello <- function(x, y = 2) x + y",
+        "plain <- function(value = 1) value", "hello(x = 1)", "plain()",
+        "fs::path_abs('.')", "hel", "pla", '"marked.txt"', "marker <- '", "\ufeff\U0001f642'; old_name <- 1")
     client$deliver(namespace$Notification$new("textDocument/didOpen", list(textDocument = list(
         uri = uri, languageId = "r", version = 1L,
-        text = "hello <- function(x) x\nhel"))))
-    completion <- request("textDocument/completion", list(textDocument = list(uri = uri),
-            position = list(line = 1L, character = 3L)))
-    stopifnot(is.null(completion$error), any(vapply(completion$result$items,
-                function(item) identical(item$label, "hello"), logical(1L))))
+        text = paste(content, collapse = "\r\n")))))
+    symbol_names <- function() {
+        symbols <- request("textDocument/documentSymbol", list(textDocument = list(uri = uri)))
+        stopifnot(is.null(symbols$error))
+        vapply(symbols$result, `[[`, character(1L), "name")
+    }
+    stopifnot(all(c("hello", "old_name") %in% symbol_names()))
+    # U+FEFF inside the multiline string counts as one UTF-16 unit, the emoji as two.
+    row <- length(content) - 1L
+    edit <- list(start = list(line = row, character = 6L), end = list(line = row, character = 14L))
+    client$deliver(namespace$Notification$new("textDocument/didChange", list(
+        textDocument = list(uri = uri, version = 2L),
+        contentChanges = list(list(range = edit, text = "new_name")))))
+    updated <- symbol_names()
+    stopifnot("new_name" %in% updated, !"old_name" %in% updated)
+    text_request <- function(method, line, character) {
+        result <- request(method, list(textDocument = list(uri = uri),
+                position = list(line = line, character = character)))
+        stopifnot(is.null(result$error))
+        result$result
+    }
+    definition <- text_request("textDocument/definition", 9L, 3L)
+    stopifnot(identical(normalizePath(namespace$path_from_uri(definition$uri)), normalizePath(marked)))
+    for (case in list(list(name = "hello", line = 7L, call = 4L, character = 6L,
+                signature = "hello(x, y = 2)"),
+            list(name = "plain", line = 8L, call = 5L, character = 6L,
+                signature = "plain(value = 1)"))) {
+        completion <- text_request("textDocument/completion", case$line, 3L)
+        items <- Filter(function(item) identical(item$label, case$name), completion$items)
+        stopifnot(length(items) == 1L)
+        resolved <- request("completionItem/resolve", items[[1L]])
+        stopifnot(is.null(resolved$error))
+        hover <- text_request("textDocument/hover", case$call, 2L)
+        stopifnot(grepl(case$signature, paste(unlist(hover$contents), collapse = "\n"), fixed = TRUE))
+        signature <- text_request("textDocument/signatureHelp", case$call, case$character)
+        stopifnot(length(signature$signatures) == 1L,
+            identical(signature$signatures[[1L]]$label, case$signature))
+        documentation <- list(resolved$result$documentation, hover$contents,
+            signature$signatures[[1L]]$documentation)
+        if (case$name == "hello") {
+            # The existing plain-comment fallback retains source text and tags.
+            stopifnot(all(vapply(documentation, function(value) {
+                grepl(fallback, paste(unlist(value), collapse = "\n"), fixed = TRUE)
+            }, logical(1L))))
+        } else {
+            stopifnot(!grepl("documentation marker|input marker",
+                    paste(unlist(documentation), collapse = "\n")))
+        }
+    }
+    package_signature <- text_request("textDocument/signatureHelp", 6L, 13L)
+    stopifnot(length(package_signature$signatures) == 1L,
+        grepl("path_abs(", package_signature$signatures[[1L]]$label, fixed = TRUE),
+        identical(package_signature$signatures[[1L]]$documentation$kind, "markdown"),
+        nzchar(package_signature$signatures[[1L]]$documentation$value))
+    package_hover <- text_request("textDocument/hover", 6L, 7L)
+    stopifnot(length(package_hover$contents) > 0L,
+        any(grepl("path_abs", unlist(package_hover$contents), fixed = TRUE)))
     formatting <- request("textDocument/formatting", list(textDocument = list(uri = uri),
             options = list(tabSize = 2L, insertSpaces = TRUE)))
     stopifnot(!is.null(formatting$error), grepl("styler", formatting$error$message))
@@ -97,11 +202,14 @@ check_minimal_install <- function(source_path = ".") {
     }
     client$deliver(namespace$Notification$new("workspace/didChangeConfiguration",
             list(settings = list(diagnostics = TRUE))))
-    wait(function() length(state$messages) > 0)
+    wait(function() length(state$messages) > 0, "missing lintr notification")
     stopifnot(grepl("lintr", state$messages[[1L]]))
     stopifnot(is.null(request("shutdown", NULL)$error))
+    client$deliver(namespace$Notification$new("exit"))
     client$process$wait(5000)
-    cat("Minimal installation: fresh install, namespace, LSP startup, completion and missing-backend errors passed.\n")
+    stopifnot(!client$process$is_alive(), identical(client$process$get_exit_status(), 0L))
+    cat(paste0("Minimal installation: Unicode files, matching and edits, documentation cache fallback, ",
+            "local completion/hover/signatures, installed-package help and missing-backend errors passed.\n"))
 }
 
 check_minimal_install()

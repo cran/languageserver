@@ -72,8 +72,7 @@ s3_generic_descriptor <- function(fn) {
     if (!member_head(fn, "function")) {
         return(NULL)
     }
-    body <- fn[[3L]]
-    if (member_head(body, "{") && length(body) == 2L) body <- body[[2L]]
+    body <- unwrap_single_statement(fn[[3L]])
     if (member_head(body, "return") && length(body) == 2L) body <- body[[2L]]
     if (!member_head(body, "UseMethod") || length(body) < 2L ||
             !is.character(body[[2L]]) || length(body[[2L]]) != 1L) {
@@ -164,6 +163,8 @@ s3_function_record <- function(
     }
     list(
         name = name, package = package, owner = owner, formals = formals,
+        verified_binding = !require_dispatch_or_summary && isNamespaceLoaded(package) &&
+            identical(member_binding(asNamespace(package), name), list("value", fn)),
         body_hash = if (!is.null(syntax)) s3_function_identity(syntax, owner),
         generic = generic, summary = summary,
         identity = digest::digest(list(owner, formals, if (!is.null(generic) || !is.null(summary)) syntax),
@@ -420,17 +421,17 @@ s3_metadata_context <- function(packages) {
     digest::digest(records, algo = "xxhash64")
 }
 
-s3_namespace_binding <- function(ns, name) {
+s3_namespace_binding <- function(ns, name, materialize = TRUE) {
     # Re-exports can resolve through the imports environment into base.
     # Stop at an existing binding so active bindings never expose a fallback.
     base <- asNamespace("base")
     scopes <- if (identical(ns, base)) list(ns) else list(ns, parent.env(ns), base)
     for (scope in scopes) {
         if (exists(name, scope, inherits = FALSE)) {
-            return(member_binding(scope, name, materialize = TRUE))
+            return(member_binding(scope, name, materialize = materialize))
         }
     }
-    member_binding(ns, name, materialize = TRUE)
+    member_binding(ns, name, materialize = materialize)
 }
 
 s3_function_identity <- function(fn, owner = "local") {

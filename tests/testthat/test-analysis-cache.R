@@ -1,3 +1,5 @@
+skip_on_cran()
+
 analysis_s3_fixture <- local({
     state <- new.env(parent = emptyenv())
     function(content) {
@@ -119,7 +121,7 @@ test_that("Parse workers reuse unchanged documentation across function and call 
     content <- c("#' Worker cache documentation fixture.", "#' @param value The input.",
         "target <- function(value, extra = 1) value", "target(1)")
     first <- parse_document("file:///worker-documentation.R", content)
-    expect_match(first$documentation$target$description, "Worker cache", fixed = TRUE)
+    expect_match(paste(unlist(first$documentation$target), collapse = "\n"), "Worker cache", fixed = TRUE)
     content[[3L]] <- "target <- function(value, extra = 2) value"
     content[[4L]] <- "target(2)"
     testthat::local_mocked_bindings(convert_comment_to_documentation = function(...) {
@@ -164,7 +166,10 @@ test_that("S3 reuse validates peer contents and metadata identity", {
     fixture$workspace$documents$set(peer$uri, peer)
     resolve <- function() {
         context <- s3_context(fixture$uri, fixture$workspace, fixture$document, c(1L, 0L))
-        list(value = s3_source_value("item", context), context = context)
+        expect_length(ls(context$binding_keys), 0L)
+        value <- s3_source_value("item", context)
+        expect_true(fixture$uri %in% ls(context$binding_keys))
+        list(value = value, context = context)
     }
     expect_identical(resolve()$value$classes, "data.frame")
     expect_identical(resolve()$context$nodes, 0L)

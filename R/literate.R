@@ -1,3 +1,7 @@
+literate_fence_or_div <- "^ {0,3}(?:`{3}|~{3}|:{3})"
+literate_region_marker <- paste(literate_fence_or_div, "^[ \\t]*#\\|",
+    "^\ufeff?(?:---|\\.\\.\\.)[ \\t]*$", sep = "|")
+
 #' Parse the structural regions of an R Markdown or Quarto document
 #'
 #' The returned model is line preserving. Fenced code blocks and fenced divs
@@ -117,8 +121,10 @@ parse_literate_regions <- function(content) {
 
     div_stack <- list()
     cell <- NULL
-    i <- yaml_end + 1L
-    while (i <= nline) {
+    # Only fence and div markers can change the state. Find possible markers
+    # in one pass so an edit need not parse every prose and code line in R.
+    boundaries <- grep(literate_fence_or_div, content, perl = TRUE)
+    for (i in boundaries[boundaries > yaml_end]) {
         line <- content[[i]]
 
         if (!is.null(cell)) {
@@ -129,7 +135,6 @@ parse_literate_regions <- function(content) {
                 cells[[length(cells) + 1L]] <- cell
                 cell <- NULL
             }
-            i <- i + 1L
             next
         }
 
@@ -148,7 +153,6 @@ parse_literate_regions <- function(content) {
                 label = header_label(opening$info, engine),
                 option_lines = integer()
             )
-            i <- i + 1L
             next
         }
 
@@ -188,7 +192,6 @@ parse_literate_regions <- function(content) {
                 line_type[[i]] <- "div"
             }
         }
-        i <- i + 1L
     }
 
     if (!is.null(cell)) {
@@ -264,6 +267,20 @@ parse_literate_regions <- function(content) {
     )
 }
 
+# A same-line edit to ordinary prose or code preserves every stored region,
+# including line numbers. Recheck lines starting like a code fence, div, YAML
+# delimiter (including a BOM) or cell option: editing either side can change
+# the interpretation of the rest of the file or a cell's label.
+update_literate_regions <- function(regions, previous, content, range) {
+    row <- range$start$line
+    if (!is.null(regions) && length(row) == 1L && row == range$end$line &&
+            row >= 0L && row < length(content) && length(previous) == length(content)) {
+        lines <- c(previous[[row + 1L]], content[[row + 1L]])
+        if (!any(grepl(literate_region_marker, lines, perl = TRUE))) return(regions)
+    }
+    parse_literate_regions(content)
+}
+
 #' Return the R code runs in a literate document
 #' @noRd
 literate_r_blocks <- function(content, regions = NULL) {
@@ -318,25 +335,114 @@ literate_r_run_at <- function(regions, row) {
 literate_r_content <- function(content, regions = NULL, parseable_only = FALSE) {
     if (is.null(regions)) regions <- parse_literate_regions(content)
     result <- rep("", length(content))
+    r_lines <- regions$line_type == "r"
+    result[r_lines] <- content[r_lines]
+    if (!isTRUE(parseable_only)) return(result)
 
     for (cell in regions$cells) {
         if (!cell$executable || !identical(tolower(cell$engine), "r")) next
         body_lines <- seq_safe(cell$body_start, cell$body_end)
-        r_lines <- body_lines[regions$line_type[body_lines] == "r"]
-        if (!length(r_lines)) next
-
-        if (isTRUE(parseable_only)) {
-            cell_content <- rep("", length(body_lines))
-            cell_content[match(r_lines, body_lines)] <- content[r_lines]
-            parsed <- tryCatch(
-                parse(text = cell_content, keep.source = TRUE),
-                error = function(e) NULL
-            )
-            if (is.null(parsed)) next
-        }
-        result[r_lines] <- content[r_lines]
+        parsed <- tryCatch(parse(text = result[body_lines], keep.source = FALSE), error = function(e) NULL)
+        if (is.null(parsed)) result[body_lines] <- ""
     }
     result
+}
+
+# Identical R text can parse differently when a fence splits an expression.
+literate_parse_hash <- function(source, regions) {
+    cells <- Filter(function(cell) cell$executable && identical(tolower(cell$engine), "r"), regions$cells)
+    bounds <- lapply(cells, function(cell) c(cell$body_start, cell$body_end))
+    get_content_hash(list(source = source, cells = bounds))
+}
+
+# Recover each R cell independently so an unmatched delimiter or quote cannot
+# consume code from a later cell. Keep physical document lines for LSP ranges.
+literate_provider_content <- function(content, regions = parse_literate_regions(content)) {
+    original <- literate_r_content(content, regions)
+    source <- normalize_parse_content(original)
+    result <- source
+    incomplete_lines <- integer()
+    inlay_lines <- integer()
+    member_packages <- character()
+    type_hints <- damaged_type_blocks <- NULL
+    hint_comments <- integer()
+    partial_tokens <- partial_strings <- list()
+    glue_fragments <- unmapped_glue <- list()
+    for (cell in regions$cells) {
+        if (!cell$executable || !identical(tolower(cell$engine), "r")) next
+        rows <- as.integer(seq_safe(cell$body_start, cell$body_end))
+        if (!length(rows)) next
+        text <- source[rows]
+        # The final document parse builds source references and the token tree.
+        # A valid cell needs its own tree only to locate actual #line directives.
+        if (!any(startsWith(text, "#line")) &&
+                !is.null(tryCatch(parse(text = text, keep.source = FALSE), error = function(e) NULL))) next
+        srcfile <- srcfilecopy("<text>", text)
+        expr <- tryCatch(parse(text = text, srcfile = srcfile, keep.source = TRUE), error = identity)
+        if (inherits(expr, "repeatedFormal")) {
+            template <- parse_tab_template(text, original[rows], srcfile, expr)
+            result[rows] <- text <- template$content
+            srcfile <- template$srcfile
+            expr <- template$expr
+        }
+        if (inherits(expr, "error")) {
+            recovered <- recover_partial_content(text, srcfile, expr, member_hints = TRUE, row_offset = rows[[1L]] - 1L)
+            member_packages <- union(member_packages, recovered$member_packages)
+            type_hints <- member_merge_type_hints(type_hints, recovered$type_hints)
+            hint_comments <- c(hint_comments, recovered$hint_comments)
+            damaged_type_blocks <- c(damaged_type_blocks, recovered$damaged_type_blocks)
+            result[rows] <- recovered$content
+            incomplete_lines <- c(incomplete_lines, rows[recovered$incomplete_lines + 1L] - 1L)
+            inlay_lines <- c(inlay_lines, rows[recovered$inlay_fallback_lines + 1L] - 1L)
+            templates <- partial_glue_template_index(recovered$token_data, original[rows], rows[[1L]] - 1L)
+            glue_fragments <- c(glue_fragments, templates$fragments)
+            unmapped_glue <- c(unmapped_glue, templates$unmapped)
+            tokens <- semantic_parse_data(recovered$token_data, text,
+                only_lines = recovered$incomplete_lines, encode = FALSE)
+            tokens$encoded <- NULL
+            tokens$lines <- tokens$lines + (rows[[1L]] - 1L)
+            partial_tokens[[length(partial_tokens) + 1L]] <- tokens
+            strings <- range_provider_strings(recovered$token_data)
+            strings$line <- strings$line + (rows[[1L]] - 1L)
+            partial_strings[[length(partial_strings) + 1L]] <- strings
+        } else {
+            result[rows] <- physical_parse_content(text, expr)
+        }
+    }
+    # Parser ids are local to a cell. Combine only the classified positions.
+    stack_fields <- function(parts) {
+        if (!length(parts)) return(NULL)
+        result <- parts[[1L]]
+        for (name in names(result)) {
+            result[[name]] <- unlist(lapply(parts, `[[`, name), use.names = FALSE)
+        }
+        result
+    }
+    list(content = result, original_content = parse_cache_content(original, source), incomplete_lines = incomplete_lines,
+        inlay_fallback_lines = inlay_lines, member_packages = member_packages, type_hints = type_hints, hint_comments = hint_comments,
+        damaged_type_blocks = damaged_type_blocks,
+        partial_tokens = stack_fields(partial_tokens), partial_strings = stack_fields(partial_strings),
+        glue_fragments = glue_fragments, unmapped_glue = unmapped_glue)
+}
+
+# Read just the lines needed by a cursor provider. Keep the original cursor
+# line for its token replacement and recover other lines as the worker did.
+#' @inheritParams server-objects
+#' @noRd
+document_cursor_lines <- function(document, rows, cursor_row) {
+    lines <- document$content[rows]
+    if (document$is_rmarkdown) {
+        lines[document$regions$line_type[rows] != "r"] <- ""
+        parsed <- document$parse_data
+        if (length(parsed$literate_replacements) && identical(document$version, parsed$version) &&
+                identical(document$content, document$parsed_content)) {
+            from <- range_line_indices(parsed$partial_incomplete_lines, rows[[1L]] - 1L, rows[[length(rows)]] - 1L)
+            from <- from[parsed$partial_incomplete_lines[from] != cursor_row]
+            at <- parsed$partial_incomplete_lines[from] + 2L - rows[[1L]]
+            lines[at] <- parsed$literate_replacements[from]
+        }
+    }
+    enc2utf8(lines)
 }
 
 #' Get Markdown headings and executable cells from a literate document

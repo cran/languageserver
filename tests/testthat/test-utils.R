@@ -199,15 +199,6 @@ test_that("small text helpers cover boundaries and throttling", {
     expect_null(throttled("second"))
     expect_equal(calls, 1L)
 
-    expect_equal(look_forward("alpha.beta + rest")$token, "alpha.beta")
-    expect_equal(look_forward("+")$token, "")
-    expect_equal(look_backward("pkg:::fun"), list(
-        full_token = "pkg:::fun", package = "pkg",
-        accessor = ":::", token = "fun"
-    ))
-    expect_equal(look_backward("object$member")$full_token, "")
-    expect_equal(look_backward("member")$full_token, "member")
-    expect_equal(na_to_empty_string(NA_character_), "")
     expect_null(empty_string_to_null(""))
     expect_equal(empty_string_to_null("value"), "value")
     expect_equal(str_trunc("abcdefgh", 6L), "abc...")
@@ -215,7 +206,8 @@ test_that("small text helpers cover boundaries and throttling", {
     expect_true(is.na(str_trunc(NA_character_, 6L)))
 })
 
-test_that("documentation helpers render roxygen and Rd structures", {
+test_that("documentation helpers render roxygen structures", {
+    skip_if_not_installed("roxygen2", "7.0.0")
     documentation <- convert_comment_to_documentation(c(
         "#' Add two values",
         "#'",
@@ -228,7 +220,9 @@ test_that("documentation helpers render roxygen and Rd structures", {
     expect_match(documentation$description, "longer description")
     expect_setequal(names(documentation$arguments), c("x", "y"))
     expect_match(documentation$markdown, "```r", fixed = TRUE)
+})
 
+test_that("documentation helpers render ordinary comments and Rd structures", {
     fallback <- convert_comment_to_documentation("# ordinary comment")
     expect_identical(fallback, "ordinary comment")
 

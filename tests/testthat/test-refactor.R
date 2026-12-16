@@ -1,3 +1,5 @@
+skip_on_cran()
+
 refactor_test_range <- function(content, row, text) {
     start <- regexpr(text, content[[row + 1L]], fixed = TRUE)[[1L]] - 1L
     stopifnot(start >= 0L)
@@ -723,7 +725,7 @@ test_that("extract function passes a binding read by its own assignment", {
 test_that("inline local variable removes its declaration and preserves precedence", {
     content <- c(
         "outer <- function(argument) {",
-        "  value <- argument + 1",
+        "  value <- 2 + 1",
         "  print(value * 2)",
         "}"
     )
@@ -740,7 +742,7 @@ test_that("inline local variable removes its declaration and preserves precedenc
         content, actions[[1L]]$edit$changes[[fixture$uri]])
     expect_equal(actual, paste(c(
         "outer <- function(argument) {",
-        "  print((argument + 1) * 2)",
+        "  print((2 + 1) * 2)",
         "}"
     ), collapse = "\n"))
     expect_silent(parse(text = actual))
@@ -875,6 +877,114 @@ test_that("refactor actions honor requested kinds and current parse versions", {
         selected, list("refactor")), list())
 })
 
+test_that("refactorings use complete local scopes on either side of damaged code", {
+    content <- c("first <- function(a) {", "  out <- a + 1", "  out", "}", "stats::",
+        "second <- function(b) {", "  out <- b + 2", "  out", "}")
+    fixture <- provider_fixture(content)
+    for (i in c(1L, 6L)) {
+        selected <- refactor_test_range(content, i, if (i == 1L) "a + 1" else "b + 2")
+        actions <- refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+            selected, list("refactor.extract"))
+        expect_true("Extract expression to variable" %in% vapply(actions, `[[`, "", "title"))
+        selected <- refactor_test_range(content, i + 1L, "out")
+        actions <- refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+            selected, list("refactor.inline"))
+        expect_length(actions, 1L)
+    }
+    content[[3L]] <- "  stats::"
+    content[[5L]] <- ""
+    fixture <- provider_fixture(content)
+    selected <- refactor_test_range(content, 1L, "a + 1")
+    expect_length(refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+            selected, list("refactor")), 0L)
+
+    content <- c("value <- 2 * (3 + 4)", "extracted_value +")
+    fixture <- provider_fixture(content)
+    selected <- refactor_test_range(content, 0L, "3 + 4")
+    actions <- refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+        selected, list("refactor.extract"))
+    action <- refactor_action_with_title(actions, "Extract expression to variable")
+    expect_match(refactor_apply_edits(content, action$edit$changes[[fixture$uri]]),
+        "extracted_value_2 <- 3 + 4", fixed = TRUE)
+})
+
+test_that("global blocks keep workspace bindings and require a ready index for extraction", {
+    for (trailer in list(character(), "stats::")) {
+        content <- c("{", "  published <- (1 + 2) * 3", "}", trailer)
+        fixture <- provider_fixture(content)
+        actions <- function(selection) {
+            refactor_code_actions(fixture$uri, fixture$workspace, fixture$document, selection, list("refactor.extract"))
+        }
+        assignment <- refactor_test_range(content, 1L, trimws(content[[2L]]))
+        # Moving this assignment into a new function would hide it from
+        # scripts that source this file.
+        expect_length(actions(assignment), 0L)
+        expression <- refactor_test_range(content, 1L, "1 + 2")
+        expect_length(actions(expression), 2L)
+        fixture$workspace$index <- list(indexing_status = function() list(done = FALSE, failed = 0L))
+        expect_length(actions(expression), 0L)
+    }
+})
+
+test_that("extracting nested standalone blocks preserves their final assignment", {
+    content <- c("f <- function(arg) {", "  {", "    { arg + 1 -> value }", "    # final assignment above",
+        "  }", "  value * 2", "}")
+    fixture <- provider_fixture(content)
+    selected <- list(start = list(row = 1L, col = 2L), end = list(row = 4L, col = 3L))
+    actions <- refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+        selected, list("refactor.extract"))
+    action <- refactor_action_with_title(actions, "Extract selection to function")
+    edited <- refactor_apply_edits(content, action$edit$changes[[fixture$uri]])
+    expect_match(edited, "value <- extracted_function(arg)", fixed = TRUE)
+    expect_identical(eval(parse(text = edited))(3), 8)
+})
+
+test_that("inline follows adjacent evaluations through standalone braces only", {
+    inline <- function(body) {
+        content <- c("f <- function(arg) {", body, "}")
+        fixture <- provider_fixture(content)
+        row <- which(grepl("saved <-", content, fixed = TRUE)) - 1L
+        actions <- refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+            refactor_test_range(content, row, "saved"), list("refactor.inline"))
+        if (length(actions)) refactor_apply_edits(content, actions[[1L]]$edit$changes[[fixture$uri]])
+    }
+    sides <- c("  {", "    {", "      saved <- arg", "    }", "  }", "  {", "    saved * 2", "  }")
+    edited <- inline(sides)
+    expect_match(edited, "(arg) * 2", fixed = TRUE)
+    expect_identical(eval(parse(text = edited))(3), 6)
+    # Intervening work either before leaving or after entering a block.
+    for (after in c(3L, 5L, 6L)) expect_null(inline(append(sides, "    arg <- 0", after = after)))
+    for (open in c("  if (arg) {", "  result <- {", "  delayed <- function() {")) {
+        expect_null(inline(c(open, "    saved <- 1", "  }", "  saved")))
+    }
+    expect_null(inline(c("  saved <- arg", "  if (arg) {", "    saved", "  }")))
+})
+
+test_that("extract never moves unbraced lambda bodies or defaults outside their function", {
+    skip_if(getRversion() < "4.1")
+    for (line in c("f <- \\(x) (x + 1) * 2", "f <- \\(x = x + 1) x")) {
+        content <- c(line, "pkg::")
+        fixture <- provider_fixture(content)
+        selection <- refactor_test_range(content, 0L, "x + 1")
+        expect_length(refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+                selection, list("refactor.extract")), 0L)
+    }
+})
+
+test_that("extract keeps complete top-level statement groups on either side of recovery", {
+    for (gap in 0:2) {
+        content <- append(c("message('before')", "message('after')"), "pkg::", after = gap)
+        fixture <- provider_fixture(content)
+        first <- match("message('before')", content) - 1L
+        last <- match("message('after')", content) - 1L
+        selection <- list(start = list(row = first, col = 0L),
+            end = list(row = last, col = nchar(content[[last + 1L]])))
+        actions <- refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+            selection, list("refactor.extract"))
+        expect_length(actions, if (gap == 1L) 0L else 1L)
+    }
+})
+
 test_that("refactor selections cannot cross literate R cells", {
     uri <- "file:///refactor.qmd"
     content <- c(
@@ -957,4 +1067,62 @@ test_that("inline variable ignores comments around assignment operators", {
         "  (a + 1) * 2",
         "}"
     ), collapse = "\n"))
+})
+
+test_that("refactor selection matches XML-only snapshots and defers XML for a cursor", {
+    content <- c("outer <- function(x) {", "  y <- x + 1", "  # between statements", "  y * 3", "}")
+    fixture <- provider_fixture(content)
+    parsed <- fixture$document$parse_data
+    selections <- list(refactor_test_range(content, 1L, "x + 1"),
+        list(start = list(row = 1L, col = 2L), end = list(row = 3L, col = 7L)))
+    actions <- function(r) refactor_code_actions(fixture$uri, fixture$workspace, fixture$document, r, NULL)
+    expected <- lapply(selections, actions)
+    expect_true(all(lengths(expected) > 0L))
+
+    parsed$xml_doc <- parsed$xml_data <- NULL
+    parsed$xml_deferred <- TRUE
+    cursor <- list(row = 0L, col = 1L)
+    expect_identical(actions(list(start = cursor, end = cursor)), list())
+    expect_null(parsed$xml_doc)
+    expect_identical(lapply(selections, actions), expected)
+})
+
+test_that("all refactorings share the compact syntax tree and support XML-only snapshots", {
+    code <- c("f <- function(x) {", "  extracted_value <- 1",
+        "  `\U0001f600\u03b1` <- x + 1L", "  `\U0001f600\u03b1`", "}")
+    fixture <- provider_fixture(code)
+    parsed <- fixture$document$parse_data
+    xml <- parsed$xml_data
+    parsed$xml_doc <- parsed$xml_data <- NULL
+    parsed$xml_deferred <- TRUE
+    at <- function(row, col) list(row = row, col = col)
+    ranges <- list(refactor_test_range(code, 2L, "x + 1L"),
+        list(start = at(2L, 2L), end = at(3L, nchar(code[[4L]]))),
+        list(start = at(3L, 4L), end = at(3L, 4L)))
+    collect <- function() {
+        lapply(ranges, function(r) {
+            refactor_code_actions(fixture$uri, fixture$workspace, fixture$document, r, NULL)
+        })
+    }
+    indexed <- collect()
+    expect_identical(vapply(indexed[[1L]], `[[`, "", "title"),
+        c("Extract expression to variable", "Extract selection to function"))
+    expect_true(any(vapply(indexed[[2L]], `[[`, "", "title") == "Extract selection to function"))
+    expect_match(indexed[[3L]][[1L]]$title, "Inline local variable", fixed = TRUE)
+    expect_null(parsed$xml_doc)
+    expect_null(parsed$refactor_syntax)
+
+    parsed$xml_data <- xml
+    parsed$syntax_data <- NULL
+    expect_identical(collect(), indexed)
+    expect_true(length(parsed$refactor_syntax$terminals) > 0L)
+})
+
+test_that("extraction retains ordinary equals assignments inside selected statements", {
+    content <- c("f <- function(x) {", "  { value = x + 1; print(value) }", "}")
+    fixture <- provider_fixture(content)
+    selected <- refactor_test_range(content, 1L, "{ value = x + 1; print(value) }")
+    actions <- refactor_code_actions(fixture$uri, fixture$workspace, fixture$document,
+        selected, "refactor.extract")
+    expect_identical(vapply(actions, `[[`, "", "title"), "Extract selection to function")
 })

@@ -1,3 +1,5 @@
+skip_on_cran()
+
 test_that("Workspace validates caches and resolves imported namespaces", {
     old_parse <- lsp_settings$get("parse_cache_max_mb")
     old_diagnostics <- lsp_settings$get("diagnostics_cache_max_mb")
@@ -269,4 +271,78 @@ test_that("get_diagnostics_globals handles failed namespace loads and retries ne
     expect_equal(formals(globals_after$file_ext), formals(tools::file_ext))
     expect_true(exists("file_ext", envir = globals_unindexed_after, mode = "function", inherits = FALSE))
     expect_equal(formals(globals_unindexed_after$file_ext), formals(tools::file_ext))
+})
+
+test_that("worker timeouts scale with R_LANGSVR_TIMEOUT_SCALE and ignore invalid values", {
+    withr::local_envvar(R_COVR = NA, R_LANGSVR_TIMEOUT_SCALE = NA)
+    expect_identical(worker_timeout(8, covr = 60), 8)
+    withr::local_envvar(R_COVR = "true")
+    expect_identical(worker_timeout(8, covr = 60), 60)
+    expect_identical(worker_timeout(8), 8)
+    withr::local_envvar(R_COVR = NA, R_LANGSVR_TIMEOUT_SCALE = "3")
+    expect_identical(worker_timeout(8, covr = 60), 24)
+    withr::local_envvar(R_COVR = "true", R_LANGSVR_TIMEOUT_SCALE = "1.5")
+    expect_identical(worker_timeout(8, covr = 60), 90)
+    for (invalid in c("", "abc", "0", "-2", "Inf", "NaN")) {
+        withr::local_envvar(R_COVR = NA, R_LANGSVR_TIMEOUT_SCALE = invalid)
+        expect_identical(worker_timeout(8, covr = 60), 8, info = invalid)
+    }
+})
+
+test_that("removing NAMESPACE invalidates import and diagnostic caches", {
+    root <- withr::local_tempdir()
+    writeLines("Package: namespacefixture", file.path(root, "DESCRIPTION"))
+    namespace <- file.path(root, "NAMESPACE")
+    writeLines(c("import(stats)", "importFrom(utils, head)"), namespace)
+    workspace <- Workspace$new(root)
+    workspace$import_from_namespace_file()
+    expect_true("stats" %in% workspace$imported_packages)
+    expect_equal(workspace$imported_objects$get("head"), "utils")
+    workspace$diagnostics_globals_cache <- new.env()
+    workspace$diagnostics_cache$set("sentinel", TRUE)
+
+    unlink(namespace)
+    expect_true(workspace$poll_namespace_file())
+    expect_length(workspace$imported_packages, 0L)
+    expect_false(workspace$imported_objects$has("head"))
+    expect_false(workspace$diagnostics_cache$has("sentinel"))
+    expect_null(workspace$diagnostics_globals_cache)
+    expect_null(workspace$poll_namespace_file())
+})
+
+test_that("conditional NAMESPACE directives retain only reachable imports", {
+    namespace <- withr::local_tempfile()
+    writeLines(c(
+        "if (FALSE) import(unused) else import(stats, except = filter)",
+        "if (unknown_flag) { importFrom(utils, head); importFrom(utils, tail) } else import(methods)",
+        "if (TRUE) importFrom(graphics, plot) else import(unused)",
+        "importFrom(stats, except = median)"
+    ), namespace)
+    imports <- extract_namespace_imports(namespace)
+    expect_setequal(imports$packages, c("stats", "methods"))
+    expect_named(imports$objects, c("head", "tail", "plot"))
+    expect_equal(imports$objects, list(head = "utils", tail = "utils", plot = "graphics"))
+    expect_identical(imports$directives[[1L]]$except, "filter")
+})
+
+test_that("plain package help renders terminal overstrikes as copyable editor text", {
+    withr::local_options(languageserver.package_cache_dir = withr::local_tempdir())
+    old_opts <- tools::Rd2txt_options(underline_titles = TRUE)
+    withr::defer(tools::Rd2txt_options(old_opts))
+    old_rich <- lsp_settings$get("rich_documentation")
+    withr::defer(lsp_settings$set("rich_documentation", old_rich))
+    lsp_settings$set("rich_documentation", FALSE)
+
+    hfile <- utils::help("library", package = "base")
+    terminal <- get_help(hfile, "text")
+    expect_true(grepl("\b", terminal, fixed = TRUE))
+    workspace <- Workspace$new(NULL, open_documents_only = TRUE)
+    plain <- workspace$get_help("library", "base")
+    expect_false(grepl("\b", plain, fixed = TRUE))
+    expect_match(plain, "Loading/Attaching and Listing of Packages", fixed = TRUE)
+    expect_identical(plain, workspace$get_help("library", "base"))
+    expect_true(tools::Rd2txt_options()$underline_titles)
+    local_mocked_bindings(get_help = function(...) "name_with_underscores: _\b\u00e9 / b\bb")
+    other <- Workspace$new(NULL, open_documents_only = TRUE)
+    expect_identical(other$get_help("library", "base"), "name_with_underscores: \u00e9 / b")
 })

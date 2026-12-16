@@ -97,8 +97,10 @@ get_expr_type <- function(expr) {
             "array"
         } else if (func == "list") {
             "list"
-        } else if (grepl("(R6:::?)?R6Class", func)) {
+        } else if (func %in% c("R6Class", "R6::R6Class", "R6:::R6Class")) {
             "R6"
+        } else if (func == "S7::new_class") {
+            "S7"
         } else if (func %in% c("setClass", "methods::setClass")) {
             "S4"
         } else if (func %in% c("setRefClass", "methods::setRefClass")) {
@@ -239,6 +241,7 @@ is_rmarkdown <- function(uri, language = NULL) {
 }
 
 #' Check if a point is in an R region
+#' @inheritParams server-objects
 #' @noRd
 check_r_region <- function(document, point) {
     !document$is_rmarkdown ||
@@ -251,32 +254,41 @@ check_r_region <- function(document, point) {
 #' in the text. This function will return `FALSE` if the token is in the text
 #' and `TRUE` if it is in a code block. For any other files, it always returns `TRUE`.
 #'
+#' @inheritParams server-objects
 #' @noRd
 check_scope <- function(uri, document, point) {
     check_r_region(document, point) && !enclosed_by_quotes(document, point)
 }
 
 is_ascii_string <- function(x) {
-    length(x) == 1 && !is.na(x) && !grepl("[^\\x00-\\x7F]", x)
+    length(x) == 1L && !is.na(x) && is_ascii_vector(x)
 }
 
 is_ascii_vector <- function(x) {
-    if (!length(x)) {
-        return(TRUE)
-    }
-    any_non_ascii <- any(grepl("[^\\x00-\\x7F]", x), na.rm = TRUE)
-    !any_non_ascii
+    !any(grepl("[^\\x00-\\x7F]", x, perl = TRUE, useBytes = TRUE))
+}
+
+has_stringi <- function() requireNamespace("stringi", quietly = TRUE)
+
+# Quote each code point separately so a literal backslash followed by E,
+# regex punctuation, or a non-ASCII character can be matched in either engine.
+unicode_literal_pattern <- function(pattern, separator = "") {
+    points <- utf8ToInt(enc2utf8(pattern))
+    if (anyNA(points)) return("(?!)")
+    paste(sprintf("\\x{%X}", points), collapse = separator)
 }
 
 match_with <- function(x, token) {
-    if (is_ascii_string(token) && is_ascii_vector(x)) {
-        matches <- .Call("match_with_c", PACKAGE = "languageserver", x, token)
-        matches[is.na(matches)] <- FALSE
-        return(matches)
-    }
     if (is.na(token)) return(rep(NA, length(x)))
     if (!nzchar(token)) return(!is.na(x))
-    matches <- stringi::stri_detect_fixed(x, token, case_insensitive = TRUE)
+    if (is_ascii_string(token) && is_ascii_vector(x)) {
+        matches <- .Call("match_with_c", PACKAGE = "languageserver", x, token)
+    } else if (has_stringi()) {
+        matches <- stringi::stri_detect_fixed(x, token, case_insensitive = TRUE)
+    } else {
+        pattern <- paste0("(*UTF)(*UCP)(?i)", unicode_literal_pattern(token))
+        matches <- grepl(pattern, enc2utf8(x), perl = TRUE)
+    }
     matches[is.na(matches)] <- FALSE
     matches
 }
@@ -287,10 +299,12 @@ fuzzy_find <- function(x, pattern) {
     if (is_ascii_string(pattern) && is_ascii_vector(x)) {
         matches <- .Call("fuzzy_find_c", PACKAGE = "languageserver", x, pattern)
     } else {
-        characters <- strsplit(pattern, "", fixed = TRUE)[[1L]]
-        subsequence_regex <- paste0("\\Q", characters, "\\E", collapse = ".*")
-        matches <- stringi::stri_detect_regex(x, subsequence_regex,
-            case_insensitive = TRUE, dotall = TRUE)
+        subsequence <- unicode_literal_pattern(pattern, ".*")
+        if (has_stringi()) {
+            matches <- stringi::stri_detect_regex(x, subsequence, case_insensitive = TRUE, dotall = TRUE)
+        } else {
+            matches <- grepl(paste0("(*UTF)(*UCP)(?is)", subsequence), enc2utf8(x), perl = TRUE)
+        }
     }
     matches[is.na(matches)] <- FALSE
     matches
@@ -313,7 +327,7 @@ extract_blocks <- function(content) {
 get_signature <- function(symbol, expr) {
     signature <- format(expr[1:2])
     signature <- paste0(trimws(signature, which = "left"), collapse = "")
-    signature <- gsub("^function\\s*", symbol, signature)
+    signature <- paste0(symbol, sub("^function\\s*", "", signature))
     signature <- gsub("\\s*NULL$", "", signature)
     signature
 }
@@ -339,13 +353,11 @@ ncodeunit <- function(s) {
 #' @param units 0-indexed UTF-16 code units
 #'
 #' @noRd
-code_point_from_unit <- function(line, units) {
-    if (any(is.infinite(units))) {
+code_point_from_unit <- function(line, units, cache = NULL) {
+    if (is.double(units) && any(is.infinite(units))) {
         units[is.infinite(units)] <- NA_integer_
     }
-    # Performance: Use C implementation for fast UTF-16 conversions
-    # This is called on every keystroke (completion, hover, signature help)
-    .Call("code_point_from_unit_c", PACKAGE = "languageserver", line, as.integer(units))
+    .Call("ls_position_columns", line, as.integer(units), 1L, cache, PACKAGE = "languageserver")
 }
 
 #' Determine code units given code points
@@ -354,14 +366,12 @@ code_point_from_unit <- function(line, units) {
 #' @param pts 0-indexed code points
 #'
 #' @noRd
-code_point_to_unit <- function(line, pts) {
-    if (any(is.infinite(pts))) {
+code_point_to_unit <- function(line, pts, cache = NULL) {
+    if (is.double(pts) && any(is.infinite(pts))) {
         pts[is.infinite(pts)] <- NA_integer_
     }
-    pts[pts < 0] <- 0
-    # Performance: Use C implementation for fast UTF-16 conversions
-    # This is called for every position in handlers and diagnostics
-    .Call("code_point_to_unit_c", PACKAGE = "languageserver", line, as.integer(pts))
+    if (is.double(pts)) pts[pts < 0] <- 0
+    .Call("ls_position_columns", line, as.integer(pts), 0L, cache, PACKAGE = "languageserver")
 }
 
 
@@ -459,35 +469,10 @@ throttle <- function(fun, t = 1) {
     }
 }
 
-#' sanitize package objects names
-#'
-#' Remove unwanted objects, _e.g._ `names<-`, `%>%`, `.__C_` etc.
-#'
-#' @noRd
-sanitize_names <- function(objects) {
-    objects[stringi::stri_detect_regex(objects, r"(^([^\W_]|\.(?!_))(\w|\.)*$)")]
-}
+# Unicode White_Space, including non-breaking spaces and U+0085 (NEXT LINE).
+unicode_whitespace <- r"([\p{Z}\x09-\x0D\x{85}])"
 
-na_to_empty_string <- function(x) if (is.na(x)) "" else x
 empty_string_to_null <- function(x) if (nzchar(x)) x else NULL
-
-look_forward <- function(text) {
-    matches <- stringi::stri_match_first_regex(text, r"(^(?:[^\W]|\.)*\b)")[1]
-    list(
-        token = na_to_empty_string(matches[1])
-    )
-}
-
-look_backward <- function(text) {
-    matches <- stringi::stri_match_first_regex(
-        text, r"((?<!\$)(?:\b|(?=\.))(?:([a-zA-Z][a-zA-Z0-9.]+)(:::?))?((?:[^\W_]|\.)(?:[^\W]|\.)*)?$)")
-    list(
-        full_token = na_to_empty_string(matches[1]),
-        package  = na_to_empty_string(matches[2]),
-        accessor = na_to_empty_string(matches[3]),
-        token = na_to_empty_string(matches[4])
-    )
-}
 
 scan_token <- function(text, col, forward = TRUE) {
     if (length(text) == 0) {
@@ -521,12 +506,19 @@ str_trunc <- function(string, width, ellipsis = "...") {
 
 uncomment <- function(x) gsub("^\\s*#+'?\\s*", "", x)
 
+roxygen2_namespace <- function() {
+    if (!requireNamespace("roxygen2", quietly = TRUE)) return(NULL)
+    namespace <- asNamespace("roxygen2")
+    if (getNamespaceVersion(namespace) < "7.0.0") NULL else namespace
+}
+
 convert_comment_to_documentation <- function(comment) {
     result <- NULL
-    roxy <- tryCatch(roxygen2::parse_text(c(
-        comment,
-        "NULL"
-    ), env = NULL), error = function(e) NULL)
+    namespace <- roxygen2_namespace()
+    roxy <- if (!is.null(namespace)) {
+        tryCatch(namespace$parse_text(c(comment, "NULL"), env = NULL),
+            error = function(e) NULL)
+    }
     if (length(roxy)) {
         result <- list(
             title = NULL,
@@ -579,6 +571,8 @@ format_roxy_text <- function(text) {
     gsub("\n", "  \n", text, fixed = TRUE)
 }
 
+#' @param doc (`Rd`) Parsed help topic containing the tagged Rd section.
+#' @noRd
 find_doc_item <- function(doc, tag) {
     for (item in doc) {
         if (attr(item, "Rd_tag") == tag) {
@@ -634,6 +628,8 @@ get_help <- function(hfile, format = c("html", "text")) {
     result
 }
 
+#' @param doc Rd content to render, including nested lists and tagged text fragments.
+#' @noRd
 convert_doc_to_markdown <- function(doc) {
     unlist(lapply(doc, function(item) {
         tag <- attr(item, "Rd_tag")
@@ -657,6 +653,8 @@ convert_doc_to_markdown <- function(doc) {
     }))
 }
 
+#' @param doc Rd content to render, which can be a list, a text fragment or a missing section.
+#' @noRd
 convert_doc_string <- function(doc) {
     paste0(convert_doc_to_markdown(doc), collapse = " ")
 }
@@ -695,7 +693,7 @@ xdoc_top_level_index <- function(x, syntax = NULL, navigation = NULL) {
         all_nodes <- xml_find_all_(x, "descendant::*")
         if (length(all_nodes) == length(syntax$id)) {
             rank <- syntax$order_rank
-            roots <- syntax$roots[syntax$token[syntax$roots] == "expr"]
+            roots <- syntax$roots[syntax$token[syntax$roots] %in% c("expr", "expr_or_assign_or_help")]
             definitions <- all_nodes[rank[navigation$node]]
             names <- syntax$text[navigation$name]
             return(list(
@@ -711,7 +709,7 @@ xdoc_top_level_index <- function(x, syntax = NULL, navigation = NULL) {
         }
     }
     nodes <- xml_children(x)
-    nodes <- nodes[xml_name(nodes) == "expr"]
+    nodes <- nodes[xml_name(nodes) %in% c("expr", "expr_or_assign_or_help")]
     # An explicit descendant axis avoids libxml2 repeatedly merging terminal
     # node sets for //*, which becomes quadratic in long, flat scripts.
     tokens <- xml_find_all_(x, "descendant-or-self::*[@line1 and not(*)]")
@@ -772,12 +770,11 @@ xdoc_find_enclosing_scopes <- function(x, line, col, top = FALSE) {
         "(@line2 > {line} or (@line2 = {line} and @col2 >= {col}-1))"
     )
     condition <- glue(condition, line = line, col = col)
+    expression <- "*[self::expr or self::expr_or_assign_or_help]"
+    enclosing <- paste0("descendant-or-self::", expression, "[", condition, "]")
 
     if (is.null(index)) {
-        xpath <- paste0(
-            "/exprlist/expr[", condition,
-            "]/descendant-or-self::expr[", condition, "]"
-        )
+        xpath <- paste0("/exprlist/", expression, "[", condition, "]/", enclosing)
         scopes <- xml_find_all_(x, xpath)
     } else {
         selected <-
@@ -785,8 +782,7 @@ xdoc_find_enclosing_scopes <- function(x, line, col, top = FALSE) {
                 index$line1 == line & index$col1 <= col) &
             (index$line2 > line |
                 index$line2 == line & index$col2 >= col - 1L)
-        scopes <- xml_find_all_(index$nodes[selected],
-            paste0("descendant-or-self::expr[", condition, "]"))
+        scopes <- xml_find_all_(index$nodes[selected], enclosing)
     }
 
     if (top) {
@@ -876,13 +872,13 @@ html_to_markdown <- function(html) {
     html_file <- file.path(tempdir(), "temp.html")
     md_file <- file.path(tempdir(), "temp.md")
     logger$info("Converting html to markdown using", html_file, md_file)
-    stringi::stri_write_lines(html, html_file)
+    write_text_lines(html, html_file)
     result <- tryCatch({
         pandoc_version <- rmarkdown::pandoc_version()
         format <- if (pandoc_version >= "2.0") "gfm" else "markdown_github"
         options <- if (pandoc_version >= "2.11") c("--lua-filter", system.file(package = "languageserver", "lua/html-to-markdown.lua"))
         rmarkdown::pandoc_convert(html_file, to = format, output = md_file, options = options)
-        paste0(stringi::stri_read_lines(md_file, encoding = "utf-8"), collapse = "\n")
+        paste0(read_text_lines(md_file, encoding = "utf-8"), collapse = "\n")
     }, error = function(e) {
         logger$info("html_to_markdown failed: ", conditionMessage(e))
         NULL
@@ -896,18 +892,31 @@ format_file_size <- function(bytes) {
 }
 
 is_text_file <- function(path, n = 1000) {
-    bin <- readBin(path, "raw", n = n)
-    is_utf8 <- stringi::stri_enc_isutf8(bin)
-    if (is_utf8) {
-        return(TRUE)
-    } else {
-        result <- stringi::stri_enc_detect(bin)[[1]]
-        conf <- result$Confidence[1]
-        if (identical(conf, 1)) {
-            return(TRUE)
+    bytes <- readBin(path, "raw", n = n + 3)
+    bin <- if (length(bytes) > n) bytes[seq_len(n)] else bytes
+    encoding <- text_bom_encoding(bytes)
+    if (!is.null(encoding)) {
+        # Zero bytes are normal in UTF-16/32 code units, but a NUL in UTF-8
+        # cannot be read into an R string.
+        return(encoding != "UTF-8" || !any(bin == as.raw(0)))
+    }
+    # R strings cannot contain NUL. rawToChar() silently strips trailing NULs.
+    if (!any(bin == as.raw(0))) {
+        if (validUTF8(rawToChar(bin))) return(TRUE)
+        # A sample can end inside a two-, three-, or four-byte UTF-8 character.
+        # Complete that character without inspecting the next one.
+        for (i in seq_len(length(bytes) - length(bin))) {
+            next_byte <- bytes[length(bin) + i]
+            if (bitwAnd(as.integer(next_byte), 0xc0) != 0x80) break
+            if (validUTF8(rawToChar(bytes[seq_len(length(bin) + i)]))) return(TRUE)
         }
     }
-    return(FALSE)
+    if (has_stringi()) {
+        detected <- stringi::stri_enc_detect(bin)[[1L]]
+        return(identical(detected$Confidence[1L], 1))
+    }
+
+    FALSE
 }
 
 compare_position <- function(position1, position2) {

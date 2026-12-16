@@ -12,7 +12,11 @@ Settings <- R6::R6Class("Settings",
             snippet_support = TRUE,
             completion_label_details = FALSE,
             max_completions = 200,
+            glue_highlighting = TRUE,
+            glue_highlight_functions = list(),
             member_completion = TRUE,
+            roxygen_type_hints = TRUE,
+            roxygen_advisory_type_hints = FALSE,
             s3_dispatch = TRUE,
             lint_cache = FALSE,
             diagnostics_cache_ttl = 5,
@@ -39,6 +43,7 @@ Settings <- R6::R6Class("Settings",
             index_batch_size = 20L,
             index_time_budget_ms = 25,
             index_persistent_cache = TRUE,
+            project_helpers = list(),
             server_capabilities = list(),
             link_file_size_limit = 16L * 1024L^2,
             nline_to_break_succession = 2L,
@@ -84,3 +89,28 @@ Settings <- R6::R6Class("Settings",
 # note that this object should not be used in sessions created by callr because
 # settings may be updated from the lsp configuration
 lsp_settings <- Settings$new()
+
+roxygen_type_hints_enabled <- function() isTRUE(lsp_settings$get("roxygen_type_hints"))
+
+# Member and dispatch caches can contain results from earlier settings.
+roxygen_hint_mode <- function() {
+    if (!roxygen_type_hints_enabled()) return("off")
+    if (isTRUE(lsp_settings$get("roxygen_advisory_type_hints"))) "advisory" else "explicit"
+}
+
+roxygen_advisory_allowed <- function(budget) {
+    !isTRUE(budget$explicit_hints_only) && isTRUE(lsp_settings$get("roxygen_advisory_type_hints"))
+}
+
+# Keep source documentation indexed for Rename. The inference setting is read
+# in the server process so a configuration change applies to accepted parses.
+roxygen_inference_hints <- function(node, attribute = "member_type_hints") {
+    hints <- attr(node, attribute, exact = TRUE)
+    if (is.null(hints) || !roxygen_type_hints_enabled()) return(NULL)
+    explicit <- attr(hints, "roxygen_explicit_tags", exact = TRUE)
+    if (!is.null(explicit) && !isTRUE(lsp_settings$get("roxygen_advisory_type_hints"))) {
+        hints[names(explicit)] <- explicit
+        attr(hints, "roxygen_explicit_tags") <- NULL
+    }
+    hints
+}

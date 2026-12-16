@@ -1,4 +1,6 @@
 #' Format an immutable document snapshot in a background worker
+#' @param snapshot (`list`) Saved URI, language, version and content used to build the default invocation.
+#' @param invocation (`list | NULL`) Prepared backend request, or `NULL` to format the snapshot with styler.
 #' @noRd
 format_document <- function(snapshot, options, range = NULL, ranges = NULL,
     formatting_options = list(), working_directory = getwd(), invocation = NULL) {
@@ -17,6 +19,9 @@ format_document <- function(snapshot, options, range = NULL, ranges = NULL,
 }
 
 #' Complete formatting only while its document snapshot is still current
+#' @param self (`LanguageServer`) Server holding the pending formatting request.
+#' @param request (`list`) Pending request from `enqueue_formatting()`, including the original
+#'   document and the submitted content used to detect subsequent edits.
 #' @noRd
 formatting_callback <- function(self, request, result = NULL, error = NULL) {
     key <- request_id_key(request$id)
@@ -46,6 +51,8 @@ formatting_callback <- function(self, request, result = NULL, error = NULL) {
 }
 
 #' Queue full-document and explicit-selection formatting without blocking input
+#' @inheritParams server-objects
+#' @param self (`LanguageServer`) Server managing the formatting worker.
 #' @noRd
 enqueue_formatting <- function(self, id, uri, document, options,
     range = NULL, ranges = NULL) {
@@ -97,7 +104,36 @@ cancel_formatting_requests <- function(self, uri = NULL, id = NULL,
     invisible(NULL)
 }
 
+# A closing parenthesis can finish a control or function header whose body
+# will start on the next line. Use the R region's lexer to find its opener.
+formatting_header_row <- function(document, row, start_line) {
+    if (row < start_line - 1L) return(NULL)
+    line <- document$line0(row)
+    if (!grepl(")", line, fixed = TRUE)) return(NULL)
+    bounds <- c(start_line - 1L, row)
+    if (grepl("#", line, fixed = TRUE)) line <- document_uncomment_lines(document, row, bounds = bounds)
+    line <- trimws(line, which = "right")
+    if (!endsWith(line, ")")) return(NULL)
+
+    end <- nchar(line)
+    open <- document_open_bracket(document, list(row = row, col = end - 1L), bounds)
+    if (open[[2L]] != "(") return(NULL)
+    location <- open[[1L]]
+    # A ')' inside a multiline literal leaves the enclosing bracket open.
+    after <- document_open_bracket(document, list(row = row, col = end), bounds)
+    if (identical(after[[1L]], location)) return(NULL)
+
+    head <- document_call_callee(document, list(row = location[[1L]], col = location[[2L]]))
+    if (is.null(head) || head$row < start_line - 1L) return(NULL)
+    token <- document$find_token(head$row, head$col, forward = FALSE)$token
+    if (token %in% c("if", "while", "for", "function") ||
+            substr(document$line0(head$row), head$col, head$col) == "\\") head$row
+}
+
 #' Return a conservative indentation-only edit
+#' @inheritParams server-objects
+#' @param point Cursor with zero-based `row` and `col` in code points.
+#' @returns (`list | NULL`) A list containing one text edit, or `NULL` when no edit is needed.
 #' @noRd
 indentation_only_edits <- function(document, point, options,
     start_line = 1L) {
@@ -118,19 +154,15 @@ indentation_only_edits <- function(document, point, options,
         strrep(" ", tab_size)
     }
 
-    scoped_content <- document$content[seq.int(start_line, row + 1L)]
-    scoped_row <- row - start_line + 1L
-    result <- find_unbalanced_bracket(
-        scoped_content,
-        scoped_row,
-        nchar(line) - 1L
-    )
-    location <- result[[1L]]
-
-    if (all(location >= 0L)) {
-        context_row <- location[[1L]] + start_line - 1L
+    context_row <- formatting_header_row(document, row - 1L, start_line)
+    if (is.null(context_row)) {
+        scoped_content <- document$content[seq.int(start_line, row + 1L)]
+        location <- find_unbalanced_bracket(scoped_content, row - start_line + 1L, nchar(line) - 1L)[[1L]]
+        if (all(location >= 0L)) context_row <- location[[1L]] + start_line - 1L
+    }
+    if (!is.null(context_row)) {
         context_line <- document$line0(context_row)
-        base <- stringi::stri_extract_first_regex(context_line, "^\\s*")
+        base <- leading_whitespace(context_line)
         indentation <- paste0(base, indent_unit)
     } else {
         previous <- row - 1L
@@ -141,7 +173,7 @@ indentation_only_edits <- function(document, point, options,
         if (previous < minimum_row) return(NULL)
 
         previous_line <- document$line0(previous)
-        indentation <- stringi::stri_extract_first_regex(previous_line, "^\\s*")
+        indentation <- leading_whitespace(previous_line)
         if (is_incomplete_line(previous_line)) {
             indentation <- paste0(indentation, indent_unit)
         }
@@ -157,24 +189,34 @@ indentation_only_edits <- function(document, point, options,
 }
 
 
+#' @inheritParams server-objects
+#' @noRd
 formatting_reply <- function(id, uri, document, options) {
     Response$new(id, run_backend(backend_request("formatting", uri, document, options = options)))
 }
 
+#' @inheritParams server-objects
+#' @noRd
 range_formatting_reply <- function(id, uri, document, range, options) {
     Response$new(id, run_backend(backend_request("formatting", uri, document,
                 mode = "range", options = options, range = range)))
 }
 
+#' @inheritParams server-objects
+#' @noRd
 ranges_formatting_reply <- function(id, uri, document, ranges, options) {
     Response$new(id, run_backend(backend_request("formatting", uri, document,
                 mode = "ranges", options = options, ranges = ranges)))
 }
 
+#' @inheritParams server-objects
+#' @noRd
 indentation_only_reply <- function(id, document, point, options, start_line = 1L) {
     Response$new(id, indentation_only_edits(document, point, options, start_line))
 }
 
+#' @inheritParams server-objects
+#' @noRd
 on_type_formatting_reply <- function(id, uri, document, point, ch, options) {
     tryCatch({
         request <- backend_request("formatting", uri, document, mode = "on_type",

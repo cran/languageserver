@@ -1,3 +1,55 @@
+# Publish generated source using the client's negotiated content provider.
+package_body_location <- function(pkgname, symbol, code, store) {
+    target <- package_body_definition(pkgname, symbol, code, store$scheme)
+    text <- attr(target, "text_document_content")
+    if (!is.null(text)) {
+        if (!store$set(target$uri, text)) return(package_body_definition(pkgname, symbol, code))
+        attr(target, "text_document_content") <- NULL
+    }
+    target
+}
+
+package_body_definition <- function(pkgname, symbol, code, scheme = NULL) {
+    text <- c(
+        "# Generated from function body. Editing this file has no effect.",
+        code
+    )
+    if (!is.null(scheme)) {
+        uri <- paste0(scheme, ":/",
+            text_document_content_segment(pkgname), "/",
+            text_document_content_segment(symbol), ".R")
+        def <- list(uri = uri, range = range(
+            position(0L, 0L), position(length(text), 0L)))
+        attr(def, "text_document_content") <- paste0(
+            paste(text, collapse = "\n"), "\n")
+        attr(def, "namespace") <- pkgname
+        return(def)
+    }
+
+    # Legacy clients open the generated body through a normal file URI.
+    # Separate package and symbol identities on case-insensitive filesystems.
+    # R bindings can be operators or names that are not valid filenames.
+    folder <- file.path(tempdir(), "languageserver-definitions",
+        digest::digest(c(pkgname, symbol), algo = "xxhash64"))
+    dir.create(folder, recursive = TRUE, showWarnings = FALSE)
+    label <- text_document_content_segment(symbol)
+    if (nchar(label, type = "bytes") > 96L ||
+            grepl("^(con|prn|aux|nul|com[1-9]|lpt[1-9])([.]|$)", label, ignore.case = TRUE)) {
+        label <- "definition"
+    }
+    temp_file <- file.path(folder, paste0(label, ".R"))
+    write_text_lines(text, temp_file)
+    def <- list(
+        uri = path_to_uri(temp_file),
+        range = range(
+            start = position(line = 0, character = 0),
+            end = position(line = length(code) + 1, character = 0)
+        )
+    )
+    attr(def, "namespace") <- pkgname
+    def
+}
+
 #' A class for storing package information
 #' @noRd
 PackageNamespace <- R6::R6Class("PackageNamespace",
@@ -41,7 +93,7 @@ PackageNamespace <- R6::R6Class("PackageNamespace",
                 sig <- format(args)
                 sig <- sig[-length(sig)]
                 sig <- paste0(trimws(sig, which = "left"), collapse = "")
-                sig <- gsub("^function\\s*", funct, sig)
+                sig <- paste0(quote_completion_name(funct), sub("^function\\s*", "", sig))
             }
             value <- list(fn = fn, context = context, signature = sig,
                 formals = if (is.null(args)) NULL else
@@ -223,34 +275,7 @@ PackageNamespace <- R6::R6Class("PackageNamespace",
                 return(NULL)
             }
 
-            text <- c(
-                "# Generated from function body. Editing this file has no effect.",
-                code
-            )
-            if (!is.null(content_scheme)) {
-                uri <- paste0(content_scheme, ":/",
-                    text_document_content_segment(self$package_name), "/",
-                    text_document_content_segment(symbol), ".R")
-                def <- list(uri = uri, range = range(
-                    position(0L, 0L), position(length(text), 0L)))
-                attr(def, "text_document_content") <- paste0(
-                    paste(text, collapse = "\n"), "\n")
-                attr(def, "namespace") <- self$package_name
-                return(def)
-            }
-
-            # Legacy clients open the generated body through a normal file URI.
-            temp_file <- file.path(tempdir(), paste0(symbol, ".R"))
-            stringi::stri_write_lines(text, temp_file)
-            def <- list(
-                uri = path_to_uri(temp_file),
-                range = range(
-                    start = position(line = 0, character = 0),
-                    end = position(line = length(code) + 1, character = 0)
-                )
-            )
-            attr(def, "namespace") <- self$package_name
-            def
+            package_body_definition(self$package_name, symbol, code, content_scheme)
         },
 
         get_body = function(funct, exported_only = TRUE) {
@@ -371,12 +396,19 @@ GlobalEnv <- R6::R6Class("GlobalEnv",
 
         get_formals = function(funct, exported_only = TRUE) {
             source <- private$source(funct, is_function = TRUE)
-            if (!is.null(source)) formals(private$parse_snapshot[[source]]$functions[[funct]])
+            fn <- if (!is.null(source)) private$parse_snapshot[[source]]$functions[[funct]]
+            if (is.function(fn)) formals(fn)
         },
 
         get_documentation = function(topic) {
             source <- private$source(topic)
-            if (!is.null(source)) private$parse_snapshot[[source]]$documentation[[topic]]
+            if (is.null(source)) return(NULL)
+            parsed <- private$parse_snapshot[[source]]
+            # Closed package files retain comment blocks so startup can index
+            # every definition without rendering help for every topic.
+            comments <- parsed$documentation_comments[[topic]]
+            if (!is.null(comments)) return(analysis_documentation(NULL, comments))
+            parsed$documentation[[topic]]
         },
 
         get_definition = function(symbol, exported_only = TRUE) {

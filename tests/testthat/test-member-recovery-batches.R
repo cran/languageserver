@@ -52,13 +52,22 @@ test_that("batched incomplete recovery preserves statements ranges and limits", 
 })
 
 test_that("line directives do not shift recovered binding positions into virtual files", {
-    content <- c('#line 1000 "virtual.R"', "value <- list(alpha = 1)", rep("", 130), "value$")
-    index <- member_document_index(content)
-    expect_identical(index$items[[1L]]$start, c(1L, 0L))
-    fixture <- provider_fixture(content)
-    result <- member_completion(fixture$uri, fixture$workspace, fixture$document,
-        list(row = 132L, col = 6L), TRUE, 200L)
-    expect_true("alpha" %in% vapply(result, `[[`, character(1L), "label"))
+    for (directive in c('#line 1000 "virtual.R"', '#line1000 "virtual.R"')) {
+        content <- c(directive, "value <- list(alpha = 1)", rep("", 130), "value$")
+        index <- member_document_index(content)
+        expect_identical(index$items[[1L]]$start, c(1L, 0L))
+        fixture <- provider_fixture(content)
+        expect_identical(member_complete_item_ids(fixture$document$parse_data), 1L)
+        result <- member_completion(fixture$uri, fixture$workspace, fixture$document,
+            list(row = 132L, col = 6L), TRUE, 200L)
+        expect_true("alpha" %in% vapply(result, `[[`, character(1L), "label"))
+
+        body <- c("f <- function(x) {", directive, "  x", "}", "stats::")
+        index <- member_document_index(body)
+        expect_identical(index$items[[1L]]$end, c(3L, 1L))
+        parsed <- parse_document("file:///directive.R", body)
+        expect_identical(member_complete_item_ids(parsed), 1L)
+    }
 })
 
 test_that("complete recovery sections do not parse once per line", {
@@ -82,4 +91,33 @@ test_that("incomplete recovery retains preceding functions aliases and effects",
     result <- member_completion(fixture$uri, fixture$workspace, fixture$document,
         list(row = 153L, col = 6L), TRUE, 200L)
     expect_true("alpha" %in% vapply(result, `[[`, character(1L), "label"))
+})
+
+test_that("a dangling member call can be followed by independent declarations", {
+    lines <- c("env$fun(", "", "lst <- list()", "lst$fun <- function(x, y) {",
+        "  x + y", "}", "lst$fun(")
+    items <- member_document_index(lines)$items
+    expect_equal(lapply(items, `[[`, "start"), list(c(2L, 0L), c(3L, 0L)))
+    expect_equal(lapply(items, `[[`, "end"), list(c(2L, 13L), c(5L, 1L)))
+
+    fixture <- provider_fixture(c("env <- new.env()", "env$fun <- function(a, b) a + b", lines))
+    for (row in c(2L, 8L)) {
+        point <- list(row = row, col = 8L)
+        signature <- signature_reply(1L, fixture$uri, fixture$workspace, fixture$document, point)$result
+        expect_identical(signature$signatures[[1L]]$label, if (row == 2L) "fun(a, b)" else "fun(x, y)")
+        point$col <- 5L
+        target <- definition_reply(1L, fixture$uri, fixture$workspace, fixture$document, point)$result
+        expect_identical(target$range$start$line, if (row == 2L) 1L else 5L)
+    }
+
+    # A valid multiline call may contain assignment expressions as arguments.
+    index <- member_document_index(c("env$fun(", "  lst <- list(),", "  1)", "env$"))
+    expect_length(index$items, 1L)
+    expect_identical(index$items[[1L]]$expr[[1L]], quote(env$fun))
+
+    bracket <- c('env[["fun"]](', "", "lst <- list()", 'lst[["run"]] <- function(y) y', 'lst[["run"]](')
+    fixture <- provider_fixture(bracket)
+    point <- list(row = 4L, col = nchar(bracket[[5L]]))
+    result <- signature_reply(1L, fixture$uri, fixture$workspace, fixture$document, point)$result
+    expect_identical(result$signatures[[1L]]$label, "run(y)")
 })

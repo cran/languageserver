@@ -18,7 +18,9 @@ section_level_regex <- paste0(
 get_r_document_sections_and_blocks <- function(content, xdoc, symbol = FALSE, outline = NULL) {
     block_lines_list <- if (is.null(outline)) extract_document_block_lines(xdoc) else outline$blocks
     index <- if (is.null(outline)) outline_block_index(block_lines_list) else outline$block_index
-    sections_and_binary_ranges <- if (!is.null(index)) {
+    sections_and_binary_ranges <- if (isTRUE(outline$plain_ranges)) {
+        list()
+    } else if (!is.null(index)) {
         outline_document_ranges(content, index, symbol)
     } else {
         get_r_document_ranges_rec(
@@ -238,25 +240,10 @@ merge_intervals <- function(start, end) {
 
 #' @noRd
 extract_document_block_lines <- function(xdoc) {
-    if (is.null(xdoc)) {
-        return(NULL)
-    }
-    block_start <- xml_find_all_(xdoc, "(//OP-LEFT-PAREN | //OP-LEFT-BRACKET | //OP-LEFT-BRACE)[parent::expr and
-        @line1 < (following-sibling::OP-RIGHT-PAREN | following-sibling::OP-RIGHT-BRACKET | following-sibling::OP-RIGHT-BRACE)/@line1]")
-    if (!length(block_start)) { # prevent floating point comparision
-        return(NULL)
-    }
-
-    block_end <- xml_find_first_(block_start, "following-sibling::OP-RIGHT-PAREN | following-sibling::OP-RIGHT-BRACKET | following-sibling::OP-RIGHT-BRACE")
-
-    block_start_line <- as.integer(xml_attr(block_start, "line1"))
-    block_end_line <- as.integer(xml_attr(block_end, "line1"))
-
-    block_lines <- unique(cbind(
-        block_start_line,
-        block_end_line - 1L
-    ))
-    lapply(1:2, function(i) block_lines[, i, drop = TRUE])
+    blocks <- outline_from_xml(xdoc)$blocks
+    if (!length(blocks[[1L]])) return(NULL)
+    keep <- !duplicated(data.frame(start = blocks[[1L]], end = blocks[[2L]]))
+    lapply(blocks, `[`, keep)
 }
 
 extract_lines_out_blocks <- function(line_seq, block_lines_list) {
@@ -278,48 +265,25 @@ extract_lines_out_blocks <- function(line_seq, block_lines_list) {
 #' some sections. if no sections defined, NULL will be returned.
 #' @noRd
 extract_document_section <- function(line_numbers, line_content) {
-    # extract comment line with at least 4 of one of `section_range_regex`
-    is_section_lines <- grepl(
-        paste0(
-            "^\\s*\\#",
-            "(", section_level_regex, ")\\s*+", # section levels group
-            "(%%)?\\s*+",
-            "(\\S.+?)\\s*+", # section names group
-            "(", section_range_regex, ")\\s*$"
-        ),
-        line_content,
-        perl = TRUE
+    # The comment and its end marker allow ordinary R indentation. Inside the
+    # comment, trim Unicode whitespace on both sides of the displayed title.
+    gap <- paste0(unicode_whitespace, "*+")
+    pattern <- paste0(
+        "(*ANY)^\\s*#(?<level>", section_level_regex, ")", gap,
+        "(?:%%)?", gap, "(?<title>.{2,}?)", gap,
+        "(?:", section_range_regex, ")\\s*$"
     )
-    if (any(is_section_lines)) {
-        section_lines <- line_numbers[is_section_lines]
-        # extract section markers of section levels and its name
-        # this should be a matrix
-        # ** section levels - the second column
-        # ** section names - the fourth column
-        section_levels_and_names <- stringi::stri_match_first(
-            line_content[is_section_lines],
-            regex = paste0(
-                "^\\s*\\#",
-                "(", section_level_regex, ")\\s*+", # section levels group
-                "(%%)?\\s*+",
-                "(\\S.+?)\\s*+", # section names group
-                "(", section_range_regex, ")\\s*$"
-            )
-        )
-        section_names <- section_levels_and_names[, 4L, drop = TRUE]
+    matches <- regexpr(pattern, line_content, perl = TRUE)
+    rows <- which(matches > 0L)
+    if (!length(rows)) return(NULL)
 
-        # define section levels based on the number of one of
-        # `section_level_prefix`
-        section_levels <- nchar(
-            section_levels_and_names[, 2L, drop = TRUE]
-        )
-        return(list(
-            lines = section_lines,
-            names = section_names,
-            levels = section_levels
-        ))
-    }
-    NULL
+    widths <- attr(matches, "capture.length")
+    start <- attr(matches, "capture.start")[rows, "title"]
+    list(
+        lines = line_numbers[rows],
+        names = substr(unname(line_content[rows]), start, start + widths[rows, "title"] - 1L),
+        levels = unname(widths[rows, "level"])
+    )
 }
 
 #' `nline_to_break_succession` or more blank lines out of block ranges should break sections succession

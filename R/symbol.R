@@ -43,6 +43,7 @@ get_document_symbol_kind <- function(type) {
             `class` = SymbolKind$Class,
             R6 = SymbolKind$Class,
             S4 = SymbolKind$Class,
+            S7 = SymbolKind$Class,
             RefClass = SymbolKind$Class,
             SymbolKind$Field
         )
@@ -51,7 +52,8 @@ get_document_symbol_kind <- function(type) {
     }
 }
 
-#' Main util function to get document symbols
+#' Find source sections to include in the document outline
+#' @inheritParams server-objects
 #' @noRd
 get_document_symbols <- function(document, xdoc, outline = NULL) {
     if (document$is_rmarkdown) {
@@ -61,6 +63,19 @@ get_document_symbols <- function(document, xdoc, outline = NULL) {
             content = document$content, xdoc = xdoc, symbol = TRUE, outline = outline
         )
     }
+}
+
+#' Make document symbols for the named functions within one definition
+#' @inheritParams server-objects
+#' @noRd
+nested_function_symbols <- function(document, syntax, rows) {
+    names <- reference_symbol_names(syntax$text[rows])
+    assignments <- syntax$parent_row[syntax$parent_row[rows]]
+    lapply(seq_along(rows), function(i) {
+        document_symbol(names[[i]], SymbolKind$Function,
+            range = navigation_range(document, syntax, assignments[[i]]),
+            selectionRange = navigation_range(document, syntax, rows[[i]]))
+    })
 }
 
 #' Sort enclosing symbols before their descendants
@@ -127,12 +142,23 @@ document_symbol_tree <- function(symbols, normalize_children = TRUE) {
 }
 
 #' Get all the symbols in the document
+#' @inheritParams server-objects
+#' @param capabilities Client capabilities for document symbols, or `NULL` for a flat outline.
+#' @returns (`Response | NULL`) A flat or hierarchical outline, or `NULL` while awaiting current parse data.
 #' @noRd
 document_symbol_reply <- function(id, uri, workspace, document, capabilities) {
     parse_data <- workspace$get_parse_data(uri)
-    if (is.null(parse_data) ||
-            (!is.null(parse_data$version) && parse_data$version != document$version)) {
-        return(NULL)
+    from_tree <- FALSE
+    pending <- is.null(parse_data) || (!is.null(parse_data$version) && parse_data$version != document$version)
+    if (pending && !class_s7_exports_current(parse_data$class_data$declarations)) return(NULL)
+    reuse <- pending && !is.null(parse_data) && outline_after_single_read(document, parse_data)
+    if (reuse && isTRUE(document$structural_snapshot) &&
+            (length(parse_data$class_data$declarations) || isTRUE(parse_data$class_data$bytes > 0))) return(NULL)
+    if (pending && !reuse) {
+        parse_data <- current_tree_structure(document)
+        if (is.null(parse_data$definitions) ||
+                (isTRUE(parse_data$nested) && isTRUE(capabilities$hierarchicalDocumentSymbolSupport))) return(NULL)
+        from_tree <- TRUE
     }
 
     cache_key <- if (isTRUE(capabilities$hierarchicalDocumentSymbolSupport)) {
@@ -147,18 +173,37 @@ document_symbol_reply <- function(id, uri, workspace, document, capabilities) {
         return(Response$new(id, result = cached$result))
     }
 
-    defns <- workspace$get_definitions_for_uri(uri)
+    if (pending && !from_tree && document$nline > 2048L) return(NULL)
+
+    defns <- if (from_tree) parse_data$definitions else workspace$get_definitions_for_uri(uri)
+    classes <- parse_data$class_data$declarations
+    # Retain the definition selected by the ordinary binding index after a reassignment.
+    classes <- Filter(function(x) {
+        !x$binding || (!is.null(defns[[x$name]]$range) && equal_range(defns[[x$name]]$range, x$range))
+    }, classes)
+    class_by_name <- list()
+    for (cls in classes) if (cls$binding) class_by_name[[cls$name]] <- cls
     logger$info("document definitions found: ", length(defns))
     
     if (isTRUE(capabilities$hierarchicalDocumentSymbolSupport)) {
         # Use hierarchical DocumentSymbol format
+        nested <- parse_data$outline_data$nested_functions[names(defns)]
         definition_symbols <- lapply(seq_along(defns), function(i) {
             def <- defns[[i]]
             name <- names(defns)[[i]]
             
-            # Check if this is a class definition and extract members
             children <- NULL
-            if (!is.null(def$type) && def$type %in% c("R6", "S4", "RefClass")) {
+            kind <- get_document_symbol_kind(def$type)
+            selection <- def$range
+            cls <- class_by_name[[name]]
+            if (!is.null(cls)) {
+                kind <- cls$kind
+                selection <- cls$selectionRange
+                children <- cls$children
+            } else if (length(nested[[i]])) {
+                kind <- SymbolKind$Function
+                children <- nested_function_symbols(document, parse_data$syntax_data, nested[[i]])
+            } else if (!is.null(def$type) && def$type %in% c("R6", "S4", "RefClass")) {
                 tryCatch({
                     children <- class_member_symbols(document, parse_data, def)
                 }, error = function(e) {
@@ -168,9 +213,9 @@ document_symbol_reply <- function(id, uri, workspace, document, capabilities) {
             
             document_symbol(
                 name = name,
-                kind = get_document_symbol_kind(def$type),
+                kind = kind,
                 range = def$range,
-                selectionRange = def$range,
+                selectionRange = selection,
                 children = children
             )
         })
@@ -211,7 +256,10 @@ document_symbol_reply <- function(id, uri, workspace, document, capabilities) {
             )
         })
         
-        result <- document_symbol_tree(c(definition_symbols, section_symbols))
+        standalone <- lapply(Filter(function(x) !x$binding, classes), function(x) {
+            document_symbol(x$name, x$kind, x$range, x$selectionRange, children = x$children)
+        })
+        result <- document_symbol_tree(c(definition_symbols, standalone, section_symbols))
     } else {
         # Use flat SymbolInformation format for backward compatibility
         definition_symbols <- lapply(seq_along(defns), function(i) {
@@ -219,7 +267,7 @@ document_symbol_reply <- function(id, uri, workspace, document, capabilities) {
             name <- names(defns)[[i]]
             symbol_information(
                 name = name,
-                kind = get_document_symbol_kind(def$type),
+                kind = if (is.null(class_by_name[[name]])) get_document_symbol_kind(def$type) else class_by_name[[name]]$kind,
                 location = location(
                     uri = uri,
                     range = def$range
@@ -256,7 +304,11 @@ document_symbol_reply <- function(id, uri, workspace, document, capabilities) {
             )
         })
         
-        result <- c(definition_symbols, section_symbols)
+        standalone <- lapply(Filter(function(x) !x$binding, classes), function(x) {
+            symbol_information(x$name, x$kind, location(uri, x$selectionRange))
+        })
+        members <- unlist(lapply(classes, class_member_information, uri = uri), recursive = FALSE)
+        result <- c(definition_symbols, standalone, members, section_symbols)
     }
 
     # Parse data is replaced after an edit. Keep the immutable result with
@@ -264,12 +316,15 @@ document_symbol_reply <- function(id, uri, workspace, document, capabilities) {
     parse_data$document_symbols_cache[[cache_key]] <- list(
         content = document$content,
         succession = succession,
+        section_ends = vapply(sections, function(section) as.integer(section$end_line - 1L), integer(1L)),
         result = result
     )
     Response$new(id, result = result)
 }
 
 #' Get all the symbols in the workspace matching a query
+#' @param workspaces List of workspaces to search for matching definitions.
+#' @returns (`Response`) Matching symbols and their source locations across the supplied workspaces.
 #' @noRd
 workspace_symbol_reply <- function(id, workspaces, query) {
     defns <- list()
@@ -278,15 +333,52 @@ workspace_symbol_reply <- function(id, workspaces, query) {
     }
     logger$info("workspace symbols found: ", length(defns))
     result <- lapply(defns, function(def) {
-        symbol_information(
+        item <- symbol_information(
             name = def$name,
-            kind = get_document_symbol_kind(def$type),
+            kind = if (is.null(def$kind)) get_document_symbol_kind(def$type) else def$kind,
             location = location(
                 uri = def$uri,
                 range = def$range
             )
         )
+        item$containerName <- def$containerName
+        item
     })
 
     Response$new(id, result = result)
+}
+
+class_member_information <- function(cls, uri) {
+    lapply(cls$children, function(child) {
+        item <- symbol_information(child$name, child$kind, location(uri, child$selectionRange))
+        item$containerName <- cls$name
+        item
+    })
+}
+
+# Symbol search may return several members with the same spelling. Keep the
+# search records separate from the lexical definition table used by navigation.
+class_search_definitions <- function(definitions, classes) {
+    if (!length(classes)) return(definitions)
+    bindings <- match(vapply(classes, `[[`, character(1L), "name"), names(definitions))
+    extra <- vector("list", length(classes))
+    for (i in seq_along(classes)) {
+        cls <- classes[[i]]
+        own <- list()
+        if (cls$binding) {
+            row <- bindings[[i]]
+            if (is.na(row)) next
+            previous <- definitions[[row]]
+            if (is.null(previous$range) || !equal_range(previous$range, cls$range)) next
+            definitions[[row]]$kind <- cls$kind
+        } else {
+            own[[cls$name]] <- list(name = cls$name, kind = cls$kind, range = cls$selectionRange)
+        }
+        children <- lapply(cls$children, function(child) {
+            list(name = child$name, kind = child$kind, containerName = cls$name, range = child$selectionRange)
+        })
+        names(children) <- vapply(cls$children, `[[`, character(1L), "name")
+        extra[[i]] <- c(own, children)
+    }
+    c(definitions, unlist(extra, recursive = FALSE, use.names = TRUE))
 }

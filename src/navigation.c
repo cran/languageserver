@@ -239,6 +239,63 @@ static SEXP navigation_rows(const int *rows, int n) {
     return result;
 }
 
+typedef struct {
+    uint64_t start, end;
+} member_span;
+
+static int member_span_order(member_span a, member_span b) {
+    if (a.start != b.start) return a.start < b.start ? -1 : 1;
+    if (a.end != b.end) return a.end < b.end ? -1 : 1;
+    return 0;
+}
+
+/* Join exact physical ranges in source order. Keep the cursor at a match so
+ * duplicate items all retain their original IDs. NULL requests the R fallback
+ * for nonmonotone source references or older member-record layouts. */
+SEXP member_complete_items_c(SEXP items, SEXP syntax, SEXP roots) {
+    if (TYPEOF(items) != VECSXP || TYPEOF(roots) != INTSXP) Rf_error("invalid member scope index");
+    R_xlen_t ni = XLENGTH(items), nr = XLENGTH(roots);
+    if (ni > INT_MAX || nr > INT_MAX) Rf_error("member scope index is too large");
+    if (!ni || !nr) return Rf_allocVector(INTSXP, 0);
+
+    SEXP first = navigation_column(syntax, "line1", INTSXP);
+    R_xlen_t n = XLENGTH(first);
+    if (n > INT_MAX) Rf_error("syntax index is too large");
+    const int *line1 = INTEGER(first), *col1 = navigation_integer_rows(syntax, "col1", n);
+    const int *line2 = navigation_integer_rows(syntax, "line2", n);
+    const int *col2 = navigation_integer_rows(syntax, "col2", n);
+    member_span *ranges = (member_span *) R_alloc((size_t) nr, sizeof(member_span));
+    for (int i = 0; i < nr; ++i) {
+        if ((i & 16383) == 0) R_CheckUserInterrupt();
+        int row = navigation_row(INTEGER(roots)[i], (int) n);
+        if (line1[row] < 1 || col1[row] < 1 || line2[row] < 1 || col2[row] < 0) return R_NilValue;
+        ranges[i].start = source_position(line1[row] - 1, col1[row] - 1);
+        ranges[i].end = source_position(line2[row] - 1, col2[row]);
+        if (i && member_span_order(ranges[i - 1], ranges[i]) > 0) return R_NilValue;
+    }
+    int *matches = (int *) R_alloc((size_t) ni, sizeof(int));
+    int count = 0, cursor = 0;
+    member_span previous = {0, 0};
+    for (int i = 0; i < ni; ++i) {
+        if ((i & 16383) == 0) R_CheckUserInterrupt();
+        SEXP item = VECTOR_ELT(items, i), names = Rf_getAttrib(item, R_NamesSymbol);
+        if (TYPEOF(item) != VECSXP || XLENGTH(item) < 3 || TYPEOF(names) != STRSXP ||
+                XLENGTH(names) != XLENGTH(item) || strcmp(CHAR(STRING_ELT(names, 1)), "start") ||
+                strcmp(CHAR(STRING_ELT(names, 2)), "end")) return R_NilValue;
+        SEXP start = VECTOR_ELT(item, 1), end = VECTOR_ELT(item, 2);
+        if (TYPEOF(start) != INTSXP || XLENGTH(start) != 2 ||
+                TYPEOF(end) != INTSXP || XLENGTH(end) != 2) return R_NilValue;
+        const int *s = INTEGER(start), *e = INTEGER(end);
+        if (s[0] < 0 || s[1] < 0 || e[0] < 0 || e[1] < 0) return R_NilValue;
+        member_span current = {source_position(s[0], s[1]), source_position(e[0], e[1])};
+        if (i && member_span_order(previous, current) > 0) return R_NilValue;
+        while (cursor < nr && member_span_order(ranges[cursor], current) < 0) ++cursor;
+        if (cursor < nr && member_span_order(ranges[cursor], current) == 0) matches[count++] = i + 1;
+        previous = current;
+    }
+    return navigation_rows(matches, count);
+}
+
 SEXP syntax_index_c(SEXP data, SEXP order) {
     SEXP tokens = navigation_column(data, "token", STRSXP);
     SEXP terminal = navigation_column(data, "terminal", LGLSXP);
@@ -365,7 +422,16 @@ SEXP syntax_index_c(SEXP data, SEXP order) {
             pending_scope[pending_n++] = row;
             row = ancestor;
         }
-        while (pending_n) scope_rows[pending_scope[--pending_n]] = scope_rows[row];
+        while (pending_n) {
+            int child = pending_scope[--pending_n], first_child = id_first[ids[row]];
+            /* At file scope each statement has its own completion range.
+             * A standalone brace groups those statements without extending
+             * bindings from, for example, a local() call to its siblings. */
+            int open_block = scope_rows[row] == row && first_child >= 0 &&
+                syntax_named(tokens, first_child, "'{'");
+            scope_rows[child] = open_block ? child : scope_rows[row];
+            row = child;
+        }
     }
 
     UNPROTECT(1);
@@ -400,11 +466,35 @@ SEXP navigation_index_c(SEXP syntax) {
     int *scope_name = (int *) R_alloc((size_t) n, sizeof(int));
     int *scope_hover = (int *) R_alloc((size_t) n, sizeof(int));
     int count = 0, scope_n = 0;
+    /* This bit survives worker serialization. A pending read may select an
+     * ordinary local binding only if all calls and writes were accounted for. */
+    int simple = 1;
+    SEXP text = navigation_column(syntax, "text", STRSXP);
+    SEXP terminal = navigation_column(syntax, "terminal", LGLSXP);
+    if (XLENGTH(text) != n || XLENGTH(terminal) != n) Rf_error("invalid navigation syntax columns");
     for (int at = 0; at < n; ++at) {
         int row = order[at] - 1;
         if ((at & 16383) == 0) R_CheckUserInterrupt();
         int left = syntax_named(tokens, row, "LEFT_ASSIGN") || syntax_named(tokens, row, "EQ_ASSIGN");
         int right = syntax_named(tokens, row, "RIGHT_ASSIGN");
+        if (simple && LOGICAL(terminal)[row]) {
+            const char *kind = CHAR(STRING_ELT(tokens, row));
+            if (left) {
+                const char *op = CHAR(STRING_ELT(text, row));
+                if (strcmp(op, "<-") && strcmp(op, "=")) simple = 0;
+            } else if (!strcmp(kind, "'('")) {
+                /* Calls, including anonymous or computed callees, may rebind
+                 * a name in their caller. Function parameter lists are inert. */
+                if (!parent[row] || !close[parent[row] - 1]) simple = 0;
+            } else if (strcmp(kind, "SYMBOL") && strcmp(kind, "SYMBOL_FORMALS") &&
+                    strcmp(kind, "NUM_CONST") && strcmp(kind, "STR_CONST") && strcmp(kind, "NULL_CONST") &&
+                    strcmp(kind, "FUNCTION") && strcmp(kind, "COMMENT") && strcmp(kind, "')'") &&
+                    strcmp(kind, "'{'") && strcmp(kind, "'}'") && strcmp(kind, "','") &&
+                    strcmp(kind, "EQ_FORMALS") && strcmp(kind, "'+'") && strcmp(kind, "'-'") &&
+                    strcmp(kind, "'*'") && strcmp(kind, "'/'") && strcmp(kind, "'^'")) {
+                simple = 0;
+            }
+        }
         if ((left || right) && parent[row]) {
             int container = parent[row] - 1, before = 0, after = 0, passed = 0;
             for (int child = first[container]; child; child = next[child - 1]) {
@@ -425,7 +515,7 @@ SEXP navigation_index_c(SEXP syntax) {
                     if (syntax_function(tokens, child - 1)) {fun[count] = value_expr; break;}
                 }
                 ++count;
-            }
+            } else simple = 0;
         }
         if (syntax_named(tokens, row, "SYMBOL_FORMALS") && parent[row] && close[parent[row]-1]) {
             int container = parent[row] - 1;
@@ -454,7 +544,9 @@ SEXP navigation_index_c(SEXP syntax) {
     SET_VECTOR_ELT(result, 4, navigation_rows(scope, scope_n));
     SET_VECTOR_ELT(result, 5, navigation_rows(scope_name, scope_n));
     SET_VECTOR_ELT(result, 6, navigation_rows(scope_hover, scope_n));
-    UNPROTECT(1);
+    SEXP simple_bindings = PROTECT(Rf_ScalarLogical(simple));
+    Rf_setAttrib(result, Rf_install("simple_bindings"), simple_bindings);
+    UNPROTECT(2);
     return result;
 }
 
@@ -505,7 +597,7 @@ SEXP syntax_enclosing_c(SEXP syntax, SEXP point) {
     }
     for (int i = root_end-1; i >= low; --i) {
         int row = navigation_row(INTEGER(roots)[i], n);
-        if (syntax_named(tokens, row, "expr") && syntax_contains(row, line, col, line1,col1,line2,col2)) {
+        if (syntax_expr(tokens, row) && syntax_contains(row, line, col, line1,col1,line2,col2)) {
             if (pending_n == capacity) Rf_error("invalid overlapping syntax roots");
             pending[pending_n++] = row;
         }
@@ -513,7 +605,7 @@ SEXP syntax_enclosing_c(SEXP syntax, SEXP point) {
     while (pending_n) {
         if (++visited > n) Rf_error("cyclic syntax children");
         int row = pending[--pending_n];
-        if (syntax_named(tokens, row, "expr")) {
+        if (syntax_expr(tokens, row)) {
             if (count == capacity) Rf_error("invalid overlapping syntax scopes");
             result[count++] = row+1;
         }

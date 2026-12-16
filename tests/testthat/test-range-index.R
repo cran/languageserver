@@ -1,3 +1,5 @@
+skip_on_cran()
+
 test_that("indexed viewport providers agree with XML for nested and Unicode calls", {
     content <- c(
         'label <- "\U0001f600"; target(éclair, βeta)',
@@ -194,6 +196,26 @@ test_that("linked editing caches ranges without losing cursor boundaries", {
     expect_identical(as.list(restored$ranges), as.list(cached$ranges))
 })
 
+test_that("document colors and links retain complete literals during incomplete edits", {
+    root <- withr::local_tempdir()
+    file.create(file.path(root, "target.R"))
+    results <- function(content) {
+        fixture <- provider_fixture(content)
+        list(
+            colors = document_color_reply(1L, fixture$uri, fixture$workspace, fixture$document)$result,
+            links = document_link_reply(2L, fixture$uri, fixture$workspace, fixture$document, root)$result
+        )
+    }
+    color <- 'label <- "\U0001f600"; paint <- "#ff0000"'
+    link <- 'source("target.R")'
+    expected <- results(c(color, "", link))
+    expect_length(expected$colors, 1L)
+    expect_length(expected$links, 1L)
+    expect_identical(results(c(color, "", link, "+")), expected)
+    expect_identical(results(c(color, "stats::", link)), expected)
+    expect_identical(results(c(color, "", link, 'x <- r"(unfinished', color, link)), expected)
+})
+
 test_that("document links observe files appearing and disappearing without edits", {
     root <- withr::local_tempdir()
     path <- file.path(root, "target.R")
@@ -230,4 +252,28 @@ test_that("native semantic deltas reconstruct edits across long common prefixes"
         expect_identical(reconstructed, current)
     }
     expect_error(semantic_token_delta(1L, integer()), "complete integer tokens")
+})
+test_that("direct child-pair projections preserve root order, multiplicity and general fallback", {
+    lines <- c("f(x, g(y), named = h(a))", "z <- list(one = 1L)", "f(x)")
+    data <- utils::getParseData(parse(text = lines, keep.source = TRUE))
+    syntax <- syntax_parse_data(data)
+    calls <- syntax_query_rows(syntax, "select(r_node(\"'('\", .parent=r_node()@call), root=row(call))")$root
+    cases <- list(c(rev(calls), calls, 0L, NA_integer_, 99999L), integer(), calls[1L], NULL)
+    for (q in c(
+        "select(r_node(.child=r_node()@child)@p, parent=row(p), child=row(child))",
+        "select(r_node(.child=r_node()@child)@p, first=row(child), second=row(p))",
+        "select(r_node(.child=r_node('expr')@child)@p, first=row(child), second=row(p))"
+    )) {
+        select <- syntax_query_pairs_reader(q)
+        for (roots in cases) expect_identical(select(syntax, roots), syntax_query_rows(syntax, q, roots = roots))
+    }
+})
+
+test_that("lowered child pairs check result size before copying the selected slice", {
+    # Supply compact integer sequences for the index columns. The requested
+    # first anchor alone would fill two columns beyond the projected-cell cap.
+    n <- as.integer(2^23 + 2)
+    syntax <- list(child_start = seq_len(n), child_end = (n - 1L):0L,
+        children = 2L:n, order_rank = seq_len(n))
+    expect_null(syntax_direct_parts(syntax, 1L))
 })

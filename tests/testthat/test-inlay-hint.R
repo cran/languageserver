@@ -1,3 +1,5 @@
+skip_on_cran()
+
 test_that("inlay hints name non-obvious positional R arguments", {
     expect_true(ServerCapabilities$inlayHintProvider$resolveProvider)
     fixture <- provider_fixture(
@@ -180,6 +182,14 @@ test_that("inlay hints work through the language server", {
         range = range(position(0L, 0L), position(2L, 0L))
     ), retry = FALSE)
     expect_equal(preserved, hints)
+
+    cold_path <- withr::local_tempfile(fileext = ".R")
+    did_open(client, cold_path, text = c("draw <- function(shape, size) NULL", "stats::", "draw(1, 2)"))
+    cold <- respond(client, "textDocument/inlayHint", list(
+        textDocument = list(uri = path_to_uri(cold_path)),
+        range = range(position(2L, 0L), position(3L, 0L))
+    ), retry = FALSE)
+    expect_identical(vapply(cold, `[[`, character(1L), "label"), c("shape =", "size ="))
 })
 
 test_that("inlay hint helpers handle malformed and empty calls", {
@@ -197,9 +207,9 @@ test_that("inlay hint helpers handle malformed and empty calls", {
     expect_length(groups, 1L)
     expect_length(groups[[1L]]$nodes, 0L)
 
-    expect_equal(match_named_formal("alpha", c("alpha", "beta")), 1L)
-    expect_equal(match_named_formal("al", c("alpha", "beta")), 1L)
-    expect_true(is.na(match_named_formal("a", c("alpha", "alpine"))))
+    expect_equal(inlay_positional_formals(c("alpha", "beta"), "alpha"), 2L)
+    expect_equal(inlay_positional_formals(c("alpha", "beta"), "al"), 2L)
+    expect_length(inlay_positional_formals(c("alpha", "alpine"), "a"), 0L)
 })
 
 test_that("inlay hints handle empty parse data and boundary ranges", {
@@ -301,6 +311,22 @@ test_that("inlay hint resolution tolerates missing metadata and documentation", 
     )
 })
 
+test_that("cold-open incomplete buffers supply inlay hints for current complete calls", {
+    fixture <- provider_fixture(c("target(one, two)", "pkg::", "target(three, four)"),
+        function(...) formals(function(first, second) NULL))
+    hints <- function() {
+        inlay_hint_reply(1L, fixture$uri, fixture$workspace, fixture$document,
+            range(position(0L, 0L), position(3L, 0L)))$result
+    }
+    expect_null(fixture$document$inlay_hint_data)
+    expect_equal(vapply(hints(), function(hint) hint$position$line, integer(1L)), c(0L, 0L, 2L, 2L))
+    inlay_hint_edit(fixture, 2L, list(list(
+        range = range(position(2L, 0L), position(2L, 6L)), text = "new_target"
+    )))
+    expect_identical(vapply(hints(), function(hint) hint$data$functionName, character(1L)),
+        rep(c("target", "new_target"), each = 2L))
+})
+
 test_that("inlay hints survive unrelated incomplete edits and refresh after parsing", {
     fixture <- provider_fixture(
         c("target(one, two)", "", "target(three, four)"),
@@ -360,6 +386,16 @@ test_that("inlay edit bound covers nested outer calls and moves with edits", {
         range = range(position(1L, 2L), position(1L, 2L)), text = "x"
     ), fixture$document$content)
     expect_null(changed)
+})
+
+test_that("inlay positions include literal U+FEFF inserted before a call", {
+    fixture <- provider_fixture("x <- 1; target(one, two)")
+    indexed <- fixture$document$inlay_hint_data
+    moved <- inlay_hint_apply_change(indexed, list(
+        range = range(position(0L, 0L), position(0L, 0L)), text = "\ufeff"
+    ), fixture$document$content)
+    expect_equal(moved$calls$col, indexed$calls$col + 1L)
+    expect_equal(moved$arguments$col, indexed$arguments$col + 1L)
 })
 
 test_that("inlay hints move untouched calls through sequential Unicode edits", {
@@ -440,7 +476,7 @@ test_that("inlay hints discard changed outer calls while retaining untouched nes
     expect_length(hints(), 0L)
 })
 
-test_that("inlay fallback drops calls when prefix replacements change their callee", {
+test_that("partial inlay hints resolve the current callee after prefix replacements", {
     for (prefix in c("obj$", "obj@", "pkg::", "renamed", "obj$\n")) {
         fixture <- provider_fixture(
             c("x <- target(one, two)", "", "target(three, four)"),
@@ -456,16 +492,20 @@ test_that("inlay fallback drops calls when prefix replacements change their call
         fixture$document$apply_content_changes(2L, list(list(
             range = range(position(0L, 0L), position(0L, 5L)), text = prefix
         )))
-        added_lines <- length(stringi::stri_split_lines(prefix)[[1L]]) - 1L
+        added_lines <- length(split_text_lines(prefix)) - 1L
         parsed <- inlay_hint_edit(fixture, 3L, list(list(
             range = range(position(1L + added_lines, 0L), position(1L + added_lines, 0L)),
             text = "other("
         )))
         expect_true(parsed$parse_error)
-        expected <- original[3:4]
-        for (i in seq_along(expected)) {
-            expected[[i]]$position$line <- expected[[i]]$position$line + added_lines
-        }
+        # Compare with the same edit in a fully parsed document. Namespace and
+        # renamed calls resolve new hints, while member callees supply none.
+        edited <- fixture$document$content
+        edited[[2L + added_lines]] <- ""
+        control <- provider_fixture(edited, fixture$workspace$get_formals)
+        expect_false(control$document$parse_data$parse_error)
+        expected <- inlay_hint_reply(1L, control$uri, control$workspace, control$document, request)$result
+        expect_length(expected, if (prefix %in% c("pkg::", "renamed")) 4L else 2L)
         expect_equal(inlay_hint_reply(
             1L, fixture$uri, fixture$workspace, fixture$document, request
         )$result, expected, info = prefix)
@@ -513,7 +553,7 @@ test_that("inlay fallback treats deletions and whitespace at callee boundaries c
     )$result, original)
 })
 
-test_that("inlay fallback drops callees after whitespace-separated prefix edits", {
+test_that("partial inlay hints respect whitespace-separated callee changes", {
     cases <- expand.grid(
         prefix = c("obj$", "obj@", "pkg::"),
         separator = c(" ", "  ", "\t"),
@@ -544,9 +584,52 @@ test_that("inlay fallback drops callees after whitespace-separated prefix edits"
             range = range(position(1L, 0L), position(1L, 0L)), text = "other("
         )))
         expect_true(parsed$parse_error)
-        expect_equal(inlay_hint_reply(
+        edited <- inlay_hint_reply(
             1L, fixture$uri, fixture$workspace, fixture$document, request
-        )$result, original[3:4], info = paste(case, collapse = "; "))
+        )$result
+        if (case$prefix == "pkg::") {
+            expect_identical(vapply(edited[1:2], function(hint) hint$data$package, character(1L)),
+                c("pkg", "pkg"))
+            edited <- edited[-(1:2)]
+        }
+        expect_equal(edited, original[3:4], info = paste(case, collapse = "; "))
+    }
+})
+
+test_that("changing a raw delimiter removes cached hints inside the unfinished string", {
+    script <- c("target(1, 2)", 's <- r"-(ok)-"', "target(3, 4)")
+    broken <- replace(script, 2L, 's <- r"--(ok)-"')
+    source <- srcfilecopy("<text>", broken)
+    tryCatch(parse(text = broken, srcfile = source, keep.source = TRUE), error = function(e) NULL)
+    french <- simpleError("<text>:2:6: INCOMPLETE_STRING inattendu(e)")
+    expect_length(recover_partial_content(broken, source, french)$inlay_fallback_lines, 0L)
+    for (literate in c(FALSE, TRUE)) {
+        code <- if (literate) c("```{r}", script, "```", "```{r}", "target(5, 6)", "```") else script
+        uri <- if (literate) "file:///raw.qmd" else "file:///raw.R"
+        doc <- Document$new(uri, version = 1L, content = code)
+        fixture <- list(uri = uri, document = doc, workspace = list(
+            get_parse_data = function(...) doc$parse_data,
+            get_formals = function(...) formals(function(first, second) NULL)
+        ))
+        parsed <- parse_document(uri, code, is_rmarkdown = literate)
+        parsed$version <- doc$version
+        doc$update_parse_data(parsed)
+        request <- range(position(0L, 0L), position(length(code), 0L))
+        rows <- function() {
+            hints <- inlay_hint_reply(1L, uri, fixture$workspace, doc, request)$result
+            vapply(hints, function(hint) hint$position$line, integer(1))
+        }
+        before <- rows()
+        string_row <- match(script[[2L]], code) - 1L
+        expect_true((string_row + 1L) %in% before)
+        inlay_hint_edit(fixture, 2L, list(list(
+            range = range(position(string_row, 8L), position(string_row, 8L)), text = "-"
+        )))
+        expect_identical(rows(), before[before != string_row + 1L])
+        inlay_hint_edit(fixture, 3L, list(list(
+            range = range(position(string_row, 8L), position(string_row, 9L)), text = ""
+        )))
+        expect_identical(rows(), before)
     }
 })
 
@@ -618,6 +701,24 @@ test_that("inlay fallback clears on full replacement and waits for current parsi
     )$result, 0L)
 })
 
+test_that("a recovered parameterless function clears previously resolved hints", {
+    declaration <- "target <- function(first, second) NULL"
+    fixture <- provider_fixture(c(declaration, "target(one, two)", ""),
+        function(...) formals(function(first, second) NULL))
+    hints <- function() {
+        inlay_hint_reply(1L, fixture$uri, fixture$workspace, fixture$document,
+            range(position(0L, 0L), position(3L, 0L)))$result
+    }
+    expect_length(hints(), 2L)
+    inlay_hint_edit(fixture, 2L, list(
+        list(range = range(position(0L, 0L), position(0L, nchar(declaration))),
+            text = "target <- function() NULL"),
+        list(range = range(position(2L, 0L), position(2L, 0L)), text = "pkg::")
+    ))
+    fixture$workspace$get_formals <- function(...) NULL
+    expect_length(hints(), 0L)
+})
+
 test_that("inlay fallback drops calls affected by comments and strings", {
     for (text in c("#", "\"", "'", "`")) {
         fixture <- provider_fixture(
@@ -661,7 +762,7 @@ test_that("inlay fallback preserves hints in an incomplete literate R cell", {
         original)
 
     fixture$workspace$get_formals <- function(...) formals(function(first) NULL)
-    expect_equal(hints(), c(list(original[[3L]]), original[1:2]))
+    expect_equal(hints(), original[c(1L, 3L)])
     fixture$workspace$get_formals <- function(...) formals(function(first, second) NULL)
 
     # Changing the engine must not leave R hints in a Python cell.
@@ -772,5 +873,41 @@ test_that("inlay hints ignore computed callees while hinting nested callee calls
             vapply(result, function(hint) hint$position$character, integer(1L)),
             c(8L, 13L)
         )
+    }
+})
+
+test_that("inlay hints probe bare aliases without inferring ordinary calls in a class file", {
+    fixture <- provider_fixture(c(
+        'C <- R6::R6Class("C", public=list(initialize=function(width, height) NULL))',
+        "add <- function(left, right) NULL",
+        "box <- list(run=function(first, second) NULL)", "alias <- box$run", "make <- C$new",
+        "add(10, 20)", "alias(10, 20)", "make(10, 20)", "box$run(10, 20)", "add(30, 40)"
+    ), function(...) formals(function(left, right) NULL))
+    original <- inlay_call_context
+    probed <- integer()
+    testthat::local_mocked_bindings(inlay_call_context = function(workspace, document, opening, member, symbols, generic) {
+        probed <<- c(probed, opening$line)
+        original(workspace, document, opening, member, symbols, generic)
+    })
+    result <- inlay_hint_reply(1L, fixture$uri, fixture$workspace, fixture$document,
+        range(position(5L, 0L), position(10L, 0L)))$result
+    expect_equal(probed, 6:8)
+    expect_equal(vapply(result, `[[`, "", "label"), paste(c(
+        "left", "right", "first", "second", "width", "height", "first", "second", "left", "right"
+    ), "="))
+})
+
+test_that("data.table bindings use ordinary argument hints with and without S7", {
+    metadata <- collections::dict()
+    metadata$set("data.table", list(roots = list(`:=` = member_value(metadata = "data.table", function_key = ":="))))
+    metadata$set("S7", list(roots = list(`:=` = member_value(metadata = "S7", function_key = ":="))))
+    testthat::local_mocked_bindings(inlay_call_context = function(...) stop("unexpected member inference"))
+    for (prefix in list("library(data.table)", c("library(data.table)", "library(S7)"))) {
+        lines <- c(prefix, "prices[, amount := round(price, 2)]", "prices[, amount := base::round(price, 2)]")
+        fixture <- provider_fixture(lines, function(...) formals(function(x, digits) NULL))
+        fixture$workspace$member_metadata <- metadata
+        reply <- inlay_hint_reply(1L, fixture$uri, fixture$workspace, fixture$document,
+            range(position(length(prefix), 0L), position(length(lines), 0L)))
+        expect_identical(vapply(reply$result, `[[`, "", "label"), c("digits =", "digits ="))
     }
 })

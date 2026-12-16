@@ -55,6 +55,62 @@ test_that("literate regions distinguish YAML Markdown divs and cells", {
     expect_identical(regions$cells[[2L]]$label, "quoted-cell")
 })
 
+test_that("editing an indented fence updates the surrounding R and Markdown lines", {
+    content <- c(
+        "    ~~~~{r}", "\t:::: ignored", "   :::: {.outer}", "   ````{r}",
+        "#| label: example", "x <- 1", "  ```", "    ````", "  ~~~~",
+        "::: inner text", "  ```` extra", "   ````\t", "::::", "prose"
+    )
+    doc <- Document$new("file:///fences.qmd", content = content)
+    expect_identical(doc$regions$line_type,
+        c("markdown", "markdown", "div", "cell", "yaml", rep("r", 6L),
+            "cell", "div", "markdown"))
+    expect_identical(doc$regions$cells[[1L]]$label, "example")
+    expect_true(doc$regions$divs[[1L]]$closed)
+
+    # A four-space indent makes the former closer part of the unclosed cell.
+    doc$apply_content_changes(2L, list(list(
+        range = range(position(11L, 0L), position(11L, 0L)), text = " ")))
+    expect_false(doc$regions$cells[[1L]]$closed)
+    expect_false(doc$regions$divs[[1L]]$closed)
+    expect_identical(tail(doc$regions$line_type, 3L), rep("r", 3L))
+})
+
+test_that("edits to ordinary headings, list items and R comments reuse literate regions", {
+    doc <- Document$new("file:///report.qmd", content = c("# Title", "- item", "```{r}", "# comment", "```"))
+    regions <- doc$regions
+    local_mocked_bindings(parse_literate_regions = function(...) stop("Unexpected full region scan"))
+    for (row in c(0L, 1L, 3L)) {
+        edit <- list(range = range(position(row, 2L), position(row, 3L)), text = "X")
+        doc$apply_content_changes(2L, list(edit))
+    }
+    expect_identical(doc$content, c("# Xitle", "- Xtem", "```{r}", "# Xomment", "```"))
+    expect_identical(doc$regions, regions)
+})
+
+test_that("incremental literate regions agree with a full scan across structural edits", {
+    content <- c("title", "text", "---", "```{r}", "#| label: old", "x <- 1", "```", "end")
+    doc <- Document$new("file:///report.qmd", content = content)
+    replace <- function(row, length, text) {
+        list(range = range(position(row, 0L), position(row, length)), text = text)
+    }
+    change <- function(...) {
+        doc$apply_content_changes(2L, list(...))
+        expect_identical(doc$regions, parse_literate_regions(doc$content))
+    }
+    change(replace(0L, 5L, "\ufeff---"), replace(1L, 4L, "title: new"))
+    expect_true(doc$regions$yaml[[1L]]$closed)
+    change(replace(2L, 3L, "ordinary"))
+    expect_false(doc$regions$yaml[[1L]]$closed)
+    change(replace(2L, 8L, "..."), replace(4L, 12L, "value"),
+        replace(5L, 6L, "\t#| label: new"))
+    expect_identical(doc$regions$cells[[1L]]$label, "new")
+    change(replace(6L, 3L, "`\n``"))
+    expect_false(doc$regions$cells[[1L]]$closed)
+    change(replace(4L, 5L, "new_value"), replace(7L, 2L, "```"))
+    expect_true(doc$regions$cells[[1L]]$closed)
+})
+
 test_that("scope is limited to R code rather than executable-cell metadata", {
     content <- c(
         "---", "title: value", "---",
@@ -100,7 +156,7 @@ test_that("R cells are validated independently with original line positions", {
         "file:///independent.qmd", content, is_rmarkdown = TRUE)
     expect_false(parsed$parse_error)
     expect_setequal(names(parsed$definitions), c("first", "last"))
-    expect_true(all(parsed$semantic_data$lines %in% c(2L, 15L)))
+    expect_setequal(parsed$semantic_data$lines, c(2L, 7L, 15L))
 
     sections <- get_rmd_document_sections(content)
     expect_setequal(
@@ -137,6 +193,28 @@ test_that("structural ranges include nested divs and ignore headings in cells", 
     divs <- Filter(function(region) region$type == "div", regions)
     expect_equal(vapply(divs, `[[`, integer(1L), "start_line"), c(5L, 6L))
     expect_equal(vapply(divs, `[[`, integer(1L), "end_line"), c(12L, 11L))
+})
+
+test_that("incomplete R cells preserve complete statements at their original positions", {
+    content <- c(
+        "prose <- 1",
+        "```{r}", "#| label: first", "first <- function(x) x", "stats::", "```",
+        "```{python}", "python <- 2", "```",
+        "```{r}", "second <- first(2)", 'raw <- r"(unfinished', "hidden <- 3", "```",
+        "```{r}", "last <- second", "```",
+        "```{r}", 'palette("#ff0000", "target.R",', "```"
+    )
+    for (ext in c("Rmd", "qmd")) {
+        parsed <- parse_document(paste0("file:///cells.", ext), content, is_rmarkdown = TRUE)
+        expect_setequal(names(parsed$definitions), c("first", "second", "last"))
+        token_lines <- unique(parsed$semantic_data$lines)
+        expect_true(all(c(3L, 10L, 15L) %in% token_lines))
+        expect_false(any(c(0L, 2L, 7L, 12L) %in% token_lines))
+        expect_true(parsed$inlay_hint_incomplete)
+        strings <- parsed$range_data$strings
+        expect_identical(substr(content[strings$line], strings$col1, strings$col2),
+            c('"#ff0000"', '"target.R"'))
+    }
 })
 
 test_that("point providers do not leak from R cells into Markdown", {
@@ -240,5 +318,15 @@ test_that("Quarto documents work end to end with isolated cells", {
     encoded <- matrix(tokens$data, ncol = 5L, byrow = TRUE)
     token_lines <- cumsum(encoded[, 1L])
     expect_true(length(token_lines) > 0L)
-    expect_true(all(token_lines %in% c(15L, 16L)))
+    expect_setequal(token_lines, c(11L, 15L, 16L))
+})
+
+test_that("line directives stay inside their R cell and preserve physical definition positions", {
+    content <- c("```{r}", '#line 1000 "generated.R"', 'header <- "start',
+        '#line 50 inside a string"', "```", "```{r}", "before <- 2", "pkg::", "after <- 3", "```")
+    parsed <- parse_document("file:///physical.qmd", content, is_rmarkdown = TRUE)
+    expect_identical(names(parsed$definitions), c("header", "before", "after"))
+    expect_equal(parsed$definitions$header$range$start, position(2L, 0L))
+    expect_equal(parsed$definitions$after$range$start, position(8L, 0L))
+    expect_identical(parsed$member_data$items[[1L]]$expr[[3L]], "start\n#line 50 inside a string")
 })

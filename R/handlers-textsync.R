@@ -1,6 +1,7 @@
-#' `textDocument/didOpen` notification handler
+#' Update the workspace index with the current document contents
 #'
-#' Handler to the `textDocument/didOpen` [Notification].
+#' @inheritParams server-objects
+#' @param self (`LanguageServer`) Server coordinating background parsing.
 #' @noRd
 update_document_index <- function(self, workspace, uri, content,
     cacheable = FALSE) {
@@ -23,28 +24,53 @@ update_document_index <- function(self, workspace, uri, content,
     invisible(NULL)
 }
 
+#' Open the client buffer and schedule its first parse
+#'
+#' @param self (`LanguageServer`) Server receiving the notification.
+#' @noRd
 text_document_did_open <- function(self, params) {
     textDocument <- params$textDocument
     uri <- uri_escape_unicode(textDocument$uri)
     cancel_formatting_requests(self, uri = uri,
         message = "Request superseded by a reopened document")
+    cancel_pending_selection(self, uri, "Selection superseded by a reopened document")
     language <- textDocument$languageId
     version <- textDocument$version
     text <- textDocument$text
     logger$info("did open:", list(uri = uri, version = version))
     path <- path_from_uri(uri)
     if (!is.null(text)) {
-        content <- stringi::stri_split_lines(text)[[1]]
+        content <- split_document_lines(text)
     } else if (file.exists(path)) {
-        content <- stringi::stri_read_lines(path)
+        content <- read_text_lines(path)
     } else {
         content <- NULL
     }
     
     workspace <- self$get_workspace(uri)
+    canonical <- index_canonical_uri(uri)
+    if (!identical(uri, canonical)) {
+        disk <- workspace$documents$get(canonical, NULL)
+        if (!is.null(disk) && !isTRUE(disk$is_open)) {
+            # The retained disk document represents the same file. A delayed
+            # worker must no longer publish its contents over this editor.
+            for (manager in list(self$parse_task_manager, self$resolve_task_manager, self$member_task_manager)) {
+                if (is.function(manager$cancel)) manager$cancel(canonical)
+            }
+            for (queue in self$pending_replies$pop(canonical, NULL)) {
+                while (queue$size()) {
+                    item <- queue$pop()
+                    self$deliver(ResponseErrorMessage$new(item$id, "RequestCancelled", "Document opened under a new URI"))
+                }
+            }
+            workspace_remove_document(self, workspace, canonical)
+        }
+    }
 
-    if (workspace$documents$has(uri)) {
-        doc <- workspace$documents$remove(uri)
+    previous <- workspace$documents$get(uri, NULL)
+    if (!is.null(previous)) {
+        previous$did_close()
+        workspace_remove_document(self, workspace, uri)
     }
     doc <- Document$new(uri, language = language, version = version, content = content)
     workspace$documents$set(uri, doc)
@@ -56,7 +82,7 @@ text_document_did_open <- function(self, params) {
 
 #' `textDocument/didChange` notification handler
 #'
-#' Handler to the `textDocument/didChange` [Notification].
+#' @param self (`LanguageServer`) Server receiving the buffer changes.
 #' @noRd
 text_document_did_change <- function(self, params) {
     textDocument <- params$textDocument
@@ -66,13 +92,16 @@ text_document_did_change <- function(self, params) {
     logger$info("did change:", list(uri = uri, version = version))
     cancel_formatting_requests(self, uri = uri,
         message = "Request superseded by a newer document version")
+    cancel_pending_selection(self, uri, "Selection superseded by a newer document version")
 
+    workspace <- self$get_workspace(uri)
     pending <- self$pending_replies$get(uri, NULL)
     for (queue in pending) {
         retained <- list()
         while (queue$size()) {
             item <- queue$pop()
             if (!is.null(item$version) && item$version < version) {
+                s3_forget_hint_waiters(workspace, uri, item$id)
                 self$deliver(ResponseErrorMessage$new(
                     item$id,
                     "RequestCancelled",
@@ -85,8 +114,6 @@ text_document_did_change <- function(self, params) {
         for (item in retained) queue$push(item)
     }
     
-    workspace <- self$get_workspace(uri)
-
     if (workspace$documents$has(uri)) {
         doc <- workspace$documents$get(uri)
         doc$apply_content_changes(version, contentChanges)
@@ -95,7 +122,7 @@ text_document_did_change <- function(self, params) {
         # tolerant of a client that sends a full replacement before didOpen.
         full_change <- Filter(function(change) is.null(change$range), contentChanges)
         content <- if (length(full_change)) {
-            stringi::stri_split_lines(full_change[[length(full_change)]]$text)[[1]]
+            split_document_lines(full_change[[length(full_change)]]$text)
         } else {
             ""
         }
@@ -126,7 +153,7 @@ text_document_will_save <- function(self, params) {
 
 #' `textDocument/didSave` notification handler
 #'
-#' Handler to the `textDocument/didSave` [Notification].
+#' @param self (`LanguageServer`) Server synchronizing the saved document.
 #' @noRd
 text_document_did_save <- function(self, params) {
     textDocument <- params[["textDocument"]]
@@ -144,14 +171,15 @@ text_document_did_save <- function(self, params) {
 
     path <- path_from_uri(uri)
     if (!is.null(text)) {
-        content <- stringi::stri_split_lines(text)[[1]]
+        content <- split_document_lines(text)
     } else if (file.exists(path)) {
-        content <- stringi::stri_read_lines(path)
+        content <- read_text_lines(path)
     } else {
         content <- NULL
     }
     doc <- workspace$documents$get(uri)
     if (!identical(doc$content, content)) {
+        cancel_pending_selection(self, uri, "Selection superseded by updated document content")
         cancel_formatting_requests(self, uri = uri,
             message = "Request superseded by updated document content")
     }
@@ -165,65 +193,66 @@ text_document_did_save <- function(self, params) {
 
 #' `textDocument/didClose` notification handler
 #'
-#' Handler to the `textDocument/didClose` [Notification].
+#' @param self (`LanguageServer`) Server releasing the open buffer.
 #' @noRd
 text_document_did_close <- function(self, params) {
     textDocument <- params$textDocument
     uri <- uri_escape_unicode(textDocument$uri)
+    cancel_pending_selection(self, uri, "Selection cancelled because the document was closed")
     cancel_formatting_requests(self, uri = uri,
         message = "Request cancelled because the document was closed")
     # Retained package documents keep their version and content after close.
     # Discard buffer parses before queuing a refresh from disk.
     if (!is.null(self$parse_task_manager)) self$parse_task_manager$cancel(uri)
     path <- path_from_uri(uri)
-    
     workspace <- self$get_workspace(uri)
-    
-    is_from_workspace <- path_has_parent(path, workspace$root)
-    # Temporary and ordinary source documents lose their last subscription on
-    # close. Retained indexed/package sources can still serve other documents.
-    retained <- is_from_workspace && (isTRUE(workspace$index$enabled) || is_package(workspace$root))
-    if (!retained) {
-        if (!is.null(self$resolve_task_manager)) self$resolve_task_manager$cancel(uri)
-        if (!is.null(self$member_task_manager)) self$member_task_manager$cancel(uri)
-    }
-    if (is.function(workspace$index$finish_document)) workspace$index$finish_document(uri)
+    index <- workspace$index
+    s3_forget_hint_waiters(workspace, uri)
+    is_from_workspace <- nzchar(path) && path_has_parent(path, workspace$root)
 
-    # remove diagnostics if file is not from workspace
-    if (!is_from_workspace) {
-        diagnostics_callback(self, uri, NULL, list())
+    if (!is_from_workspace && is.function(index$remove)) {
+        index$remove(uri)
+    } else if (is.function(index$finish_document)) {
+        index$finish_document(uri)
     }
 
-    # mark document as closed so that
-    # workspace_did_change_watched_files will not ignore it
-    if (workspace$documents$has(uri)) {
-        doc <- workspace$documents$get(uri)
-        doc$did_close()
-    }
-
-    if (!is.null(workspace$index) && isTRUE(workspace$index$enabled)) {
+    doc <- workspace$documents$get(uri, NULL)
+    if (!is.null(doc)) doc$did_close()
+    if (is_from_workspace && isTRUE(index$enabled)) {
         if (file.exists(path)) {
-            if (is.null(workspace$index$task_manager)) workspace$index$update_path(path)
-            else workspace$index$queue_path(path, force = TRUE)
+            if (is.function(self$load_index_document) && is.function(index$package_has_hint_inheritance) &&
+                    index$package_has_hint_inheritance(uri) &&
+                    length(attr(doc$parse_data$member_data$type_hints, "topics", exact = TRUE))) {
+                self$load_index_document(workspace, uri, reload = TRUE)
+            } else if (is.null(index$task_manager)) {
+                index$update_path(path)
+            } else {
+                index$queue_path(path, force = TRUE)
+            }
         } else {
-            workspace$index$remove(uri)
+            index$remove(uri)
         }
         self$prune_index_documents(workspace)
-    } else if (is_package(workspace$root) && is_from_workspace) {
+    } else if (is_from_workspace && is_package(workspace$root)) {
         # Package providers still retain full documents with indexing off.
         # Closing the editor discards unsaved content in this path too.
         if (is.function(self$load_index_document)) {
             self$load_index_document(workspace, uri, reload = TRUE)
         }
     } else {
-        diagnostics_callback(self, uri, NULL, list())
-        workspace$documents$remove(uri)
-        workspace$diagnostics_globals_cache <- NULL
-        workspace$type_hierarchy_cache$clear()
-        workspace$update_loaded_packages()
+        if (!is.null(self$diagnostics_task_manager)) self$diagnostics_task_manager$cancel(uri)
+        if (!is.null(self$resolve_task_manager)) self$resolve_task_manager$cancel(uri)
+        if (!is.null(self$member_task_manager)) self$member_task_manager$cancel(uri)
+        if (!is.null(doc)) {
+            diagnostics_callback(self, uri, NULL, list())
+            workspace_remove_document(self, workspace, uri)
+            workspace$diagnostics_globals_cache <- NULL
+            workspace$type_hierarchy_cache$clear()
+            workspace$update_loaded_packages()
+        }
     }
 
-    pending <- self$pending_replies$get(uri, NULL)
+    pending <- self$pending_replies$pop(uri, NULL)
     for (queue in pending) {
         while (queue$size()) {
             item <- queue$pop()
@@ -232,7 +261,6 @@ text_document_did_close <- function(self, params) {
             ))
         }
     }
-    self$pending_replies$remove(uri)
 }
 
 #' `textDocument/willSaveWaitUntil` notification handler

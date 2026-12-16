@@ -1,3 +1,5 @@
+skip_on_cran()
+
 readiness_catalogs <- provider_startup_s3
 
 readiness_fixture <- function(content, .local_envir = parent.frame()) {
@@ -99,6 +101,34 @@ readiness_task_manager <- function() {
     manager$promote <- function(...) NULL
     manager
 }
+
+test_that("the first completion waits for a wrapper's qualified parameter type", {
+    receiver <- "wrap(opaque())$"
+    fixture <- readiness_fixture(c("#' @param x (`hintfixture::Parcel`) A parcel.",
+            "wrap <- function(x) x", paste0(receiver, "probe")))
+    server <- fixture$server
+    document <- fixture$document
+    document$requested_packages <- member_package_request(document$parse_data)
+    expect_identical(document$requested_packages$namespace_packages, "hintfixture")
+    server$resolve_task_manager <- readiness_task_manager()
+    server$member_task_manager <- readiness_task_manager()
+    server$member_task_manager$add_task(fixture$uri, list())
+    text_document_completion(server, 1L, readiness_params(fixture, 2L, nchar(receiver)))
+    queue <- server$pending_replies$get(fixture$uri)$`textDocument/completion`
+    expect_length(server$replies, 0L)
+    expect_identical(queue$size(), 1L)
+
+    index <- member_generic_index("")
+    index$package <- "hintfixture"
+    parcel <- R6::R6Class("Parcel", public = list(status = "ready"))
+    index$roots$Parcel <- member_r6_runtime_shape(parcel, index)
+    resolve_callback(server, fixture$uri, document$version, list(packages = character(),
+            requested = document$requested_packages, members = list(hintfixture = member_index_freeze(index))))
+    expect_identical(queue$size(), 0L)
+    expect_length(server$replies, 1L)
+    expect_identical(server$replies[[1L]]$id, 1L)
+    expect_true("status" %in% vapply(server$replies[[1L]]$result$items, `[[`, "", "label"))
+})
 
 test_that("open source documents repair startup S3 metadata without member preparation", {
     previous <- stats::setNames(lapply(c("s3_dispatch", "member_completion"), lsp_settings$get),
@@ -358,7 +388,51 @@ test_that("preparse completion leaves contextual and unmatched names to the curr
 
     literate <- Document$new(sub("\\.R$", ".Rmd", fixture$uri), "rmd", 1L, c("pri", "```{r}", "\tpri", "```"))
     expect_null(basic_name_completion_reply(3L, fixture$workspace, literate, list(row = 0L, col = 3L), list()))
-    expect_true(basic_name_completion_reply(4L, fixture$workspace, literate, list(row = 2L, col = 4L), list())$result$isIncomplete)
+    reply <- basic_name_completion_reply(4L, fixture$workspace, literate, list(row = 2L, col = 4L), list())
+    expect_true(reply$result$isIncomplete)
+    expect_equal(reply$result$items[[1L]]$textEdit$range, range(position(2L, 1L), position(2L, 4L)))
+})
+
+test_that("the first S7 constructor argument requests wait for the member worker", {
+    skip_if_not_installed("S7", "1.0.0")
+    fixture <- readiness_fixture(c("library(S7)",
+            "Range := new_class(properties = list(start = class_double, end = class_double))",
+            "x <- Range(st)", "length(x)"))
+    doc <- fixture$document
+    server <- fixture$server
+    doc$requested_packages <- member_package_request(doc$parse_data)
+    server$resolve_task_manager$has <- function(...) FALSE
+    server$member_task_manager <- list(has = function(...) TRUE)
+    # An ordinary call in the same document needs no S7 constructor metadata.
+    text_document_signature_help(server, 1L, readiness_params(fixture, 3L, 7L))
+    expect_length(server$replies, 1L)
+    params <- readiness_params(fixture, 2L, 13L)
+    text_document_completion(server, 2L, params)
+    text_document_signature_help(server, 3L, params)
+    expect_length(server$replies, 1L)
+    expect_identical(drain_pending_replies(server, fixture$uri, 1L)$processed, 0L)
+    fixture$workspace$member_metadata$set("S7", member_prepare_package("S7"))
+    expect_identical(drain_pending_replies(server, fixture$uri, 1L)$processed, 2L)
+    items <- server$replies[[2L]]$result$items
+    expect_true(any(vapply(items, function(x) identical(x$insertText, "start = "), logical(1L))))
+    expect_identical(server$replies[[3L]]$result$signatures[[1L]]$label, "Range(start = numeric(0), end = numeric(0))")
+})
+
+test_that("only a factory's returned constructor waits for S7 metadata", {
+    skip_if_not_installed("S7")
+    fixture <- readiness_fixture(c("library(S7)",
+            'make <- function(value) new_class("Box", properties = list(x = class_double))',
+            "Box <- make(1)", "make(1)", "Box(1)", "alias <- make", "alias(1)"))
+    doc <- fixture$document
+    doc$requested_packages <- member_package_request(doc$parse_data)
+    waiting <- function(row, col) {
+        point <- list(row = row, col = col)
+        member_metadata_waiting(fixture$server, fixture$uri, doc, point,
+            call = doc$detect_call(point, signature = TRUE))
+    }
+    expect_false(waiting(3L, 5L))
+    expect_true(waiting(4L, 4L))
+    expect_false(waiting(6L, 6L))
 })
 
 test_that("verified S7 constructors use member readiness independently of S3 catalogs", {
@@ -394,6 +468,20 @@ test_that("cached but unloaded namespaces still preserve pending masking", {
     fixture$workspace$namespaces$set("masking", list(exists_funct = function(...) stop("loaded a cold namespace")))
     expect_true(s3_metadata_waiting(fixture$server, fixture$uri, fixture$document, list(row = 1L, col = 6L)))
     expect_true(s3_metadata_waiting(fixture$server, fixture$uri, fixture$document, list(row = 2L, col = 15L)))
+})
+
+test_that("cached non-startup generics wait for their catalog while ordinary calls reply", {
+    fixture <- readiness_fixture(c("xml2::xml_url(node)", "xml2::xml_type(node)"))
+    fixture$document$requested_packages <- list(packages = character(), namespace_packages = "xml2")
+    fixture$workspace$get_namespace("xml2")
+    waiting <- function(row) {
+        s3_metadata_waiting(fixture$server, fixture$uri, fixture$document,
+            list(row = row, col = nchar(fixture$document$line0(row)) - 1L))
+    }
+    expect_true(waiting(0L))
+    expect_false(waiting(1L))
+    fixture$workspace$s3_metadata$set("xml2", s3_prepare_namespace("xml2"))
+    expect_false(waiting(0L))
 })
 
 test_that("generic providers do not wait for member-completion model preparation", {
@@ -693,6 +781,46 @@ test_that("ordinary calls inside functions remain responsive without bypassing s
     expect_true(s3_metadata_waiting(quoted_alias$server, quoted_alias$uri, quoted_alias$document, list(row = 2L, col = 15L)))
 })
 
+test_that("a local function called inside another function can answer before package metadata", {
+    fixture <- readiness_fixture(c("library(pending)", "probe <- function(x, step = 2L) x + step",
+            "driver <- function(current_arg) {", "    glue::glue('value {current_arg}')",
+            '    "🚀"; probe(current_arg, 987654L)', "}"))
+    row <- 4L
+    line <- fixture$document$line0(row)
+    cursor <- function(name, offset) {
+        col <- as.integer(regexpr(name, line, fixed = TRUE)) - 1L + offset
+        readiness_params(fixture, row, code_point_to_unit(line, col))
+    }
+    server <- fixture$server
+    text_document_signature_help(server, 1L, cursor("987654L", 1L))
+    text_document_hover(server, 2L, cursor("probe", 1L))
+    text_document_completion(server, 3L, cursor("current_arg", 3L))
+    expect_identical(vapply(server$replies, `[[`, integer(1L), "id"), 1:3)
+    expect_match(server$replies[[1L]]$result$signatures[[1L]]$label, "step = 2L", fixed = TRUE)
+    expect_identical(server$replies[[1L]]$result$activeParameter, 1L)
+    expect_match(paste(server$replies[[2L]]$result$contents, collapse = " "), "probe(x, step = 2L)", fixed = TRUE)
+    expect_true("current_arg" %in% vapply(server$replies[[3L]]$result$items, `[[`, "", "label"))
+    expect_true(all(vapply(server$pending_replies$get(fixture$uri), function(queue) queue$size() == 0L, logical(1L))))
+})
+
+test_that("local generics and uncertain callees still wait for S3 metadata", {
+    ordinary <- "probe <- function(x) x"
+    cases <- list(
+        c("probe <- function(x) UseMethod('probe')", "f <- function() probe(1)"),
+        c(ordinary, "f <- function(`probe`) probe(1)"),
+        c(ordinary, "f <- function() { probe <- base::summary; probe(1) }"),
+        c(ordinary, "f <- function() { base::assign('probe', base::summary); probe(1) }"),
+        c("write <- base::assign", ordinary, "f <- function() { write('probe', base::summary); probe(1) }"),
+        c(ordinary, "x <- source('mask.R')", "f <- function() probe(1)"),
+        c(ordinary, "f <- function() with(mask, probe(1))")
+    )
+    for (lines in cases) {
+        fixture <- readiness_fixture(lines)
+        point <- list(row = length(lines) - 1L, col = as.integer(regexpr("probe(1)", tail(lines, 1L), fixed = TRUE)) + 5L)
+        expect_true(s3_metadata_waiting(fixture$server, fixture$uri, fixture$document, point), info = tail(lines, 1L))
+    }
+})
+
 test_that("pending attached packages can mask ordinary functions with S3 generics", {
     fixture <- readiness_fixture(c("library(masking)", "findInterval(data.frame(x = 1), )",
             "base::findInterval(1, c(0, 2))"))
@@ -881,4 +1009,23 @@ test_that("failed parse workers settle queued requests and allow a later parse",
     expect_null(document$parse_failure)
     text_document_signature_help(server, 5L, readiness_params(fixture, 0L, 19L))
     expect_match(tail(server$replies, 1L)[[1L]]$result$signatures[[1L]]$label, "findInterval", fixed = TRUE)
+})
+
+test_that("disabled mixed annotations neither prepare nor wait for partial alternatives", {
+    old <- lsp_settings$get("roxygen_advisory_type_hints")
+    withr::defer(lsp_settings$set("roxygen_advisory_type_hints", old))
+    code <- c("#' @param x (`leftpkg::Left`) or [`rightpkg::Right`] Input.",
+        "wrap <- function(x) x", "wrap(opaque())$field", "keep <- ordinary::value")
+    f <- readiness_fixture(code)
+    data <- f$document$parse_data
+    f$server$member_task_manager <- readiness_task_manager()
+    f$server$member_task_manager$add_task(f$uri, list())
+    point <- list(row = 2L, col = nchar("wrap(opaque())$"))
+    for (enabled in c(FALSE, TRUE, FALSE)) {
+        lsp_settings$set("roxygen_advisory_type_hints", enabled)
+        f$document$requested_packages <- member_package_request(data)
+        expect_setequal(f$document$requested_packages$namespace_packages,
+            c("ordinary", if (enabled) c("leftpkg", "rightpkg")))
+        expect_identical(member_metadata_waiting(f$server, f$uri, f$document, point), enabled)
+    }
 })

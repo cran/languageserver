@@ -1,3 +1,5 @@
+skip_on_cran()
+
 member_fixture <- function(code, snapshots = list(), point = NULL, language = "r") {
     content <- strsplit(code, "\n", fixed = TRUE)[[1L]]
     uri <- if (language == "r") "file:///members.R" else "file:///members.qmd"
@@ -19,6 +21,43 @@ member_items <- function(code, snapshots = list(), point = NULL, language = "r",
 }
 
 member_labels <- function(...) vapply(member_items(...), `[[`, character(1L), "label")
+
+test_that("package inference keeps lexical roots and exact calls when reading individual metadata records", {
+    snapshot <- function(package, code, exports) {
+        index <- member_generic_index(code)
+        index$package <- package
+        index$exports <- index$namespace_exports <- exports
+        keys <- paste0("private_", seq_len(80L))
+        index$definitions[keys] <- rep(list(quote(function() NULL)), length(keys))
+        index$package_roots <- stats::setNames(rep(list(member_value(type = "integer")), length(keys)), keys)
+        index$package_roots$seed <- member_value(type = "list", fields = list(from_private_root = member_value(type = "integer")))
+        member_index_freeze(index)
+    }
+    cache <- MemberMetadataCache$new(8 * 1024^2)
+    factory <- paste("factory <- function(value = seed) renamed(value)", "renamed <- implementation",
+        "implementation <- function(value) value", sep = "\n")
+    cache$set("viewone", snapshot("viewone", factory, "factory"))
+    cache$set("viewtwo", snapshot("viewtwo", "factory <- function() list(other_package = 1L)", "factory"))
+    expect_s3_class(cache$view("viewone")$definitions, "member_metadata_records")
+    expect_s3_class(cache$view("viewone")$package_roots, "member_metadata_records")
+    full <- list(keys = cache$keys, catalog = cache$catalog, get = cache$get)
+    records <- list(keys = cache$keys, catalog = cache$catalog, view = cache$view,
+        get = function(...) stop("A provider requested the full package index"))
+    items <- function(code, metadata) {
+        f <- member_fixture(code)
+        member_completion(f$document$uri, list(member_metadata = metadata), f$document, f$point, TRUE, 200L)
+    }
+    cases <- c("viewone::factory()$" = "from_private_root",
+        "library(viewone)\nfactory()$" = "from_private_root",
+        "library(viewone)\nfactory(list(local = 1))$" = "local",
+        "viewone::factory(viewtwo::factory())$" = "other_package",
+        "viewone:::renamed(list(transferred = 2))$" = "transferred")
+    for (code in names(cases)) {
+        expected <- items(code, full)
+        expect_identical(vapply(expected, `[[`, character(1L), "label"), cases[[code]])
+        expect_identical(items(code, records), expected)
+    }
+})
 
 test_that("The initial inference allowance distinguishes production from test overhead", {
     fixture <- member_fixture(paste0("x <- list(alpha = list(", paste(rep("1", 256L), collapse = ","), "))\nx$"))
@@ -183,6 +222,56 @@ test_that("Member completion inserts parseable non-syntactic names", {
     expect_identical(item$textEdit$range$end$character, 4L)
 })
 
+test_that("Quoted bracket completion replaces a literal key using the original quote style", {
+    name <- "f'un$2"
+    declaration <- paste0("obj <- list(); obj[[", encodeString(name, quote = "\""), "]] <- function(x, y) x+y")
+    for (quote in c("'", "\"")) {
+        prefix <- paste0('"\U0001f600"; obj[[', quote, "f")
+        complete <- paste0(prefix, "xx", quote, "]]()")
+        for (line in c(prefix, complete)) {
+            fixture <- member_fixture(paste(declaration, line, sep = "\n"), point = list(row = 1L, col = nchar(prefix)))
+            items <- member_completion(fixture$document$uri, fixture$workspace, fixture$document,
+                fixture$point, TRUE, 100L)
+            expect_identical(vapply(items, `[[`, character(1L), "label"), name)
+            expect_identical(items[[1L]]$insertTextFormat, InsertTextFormat$PlainText)
+            edit <- items[[1L]]$textEdit
+            expect_identical(edit$newText, encodeString(name, quote = quote))
+            expect_equal(edit$range$start$character, 11L)
+            expect_equal(edit$range$end$character, if (line == prefix) 13L else 16L)
+        }
+    }
+
+    for (lines in list(c("obj[[", "  # key", '  "f"]]'), c('obj[["f"', "]]"))) {
+        row <- which(grepl('"f"', lines, fixed = TRUE))
+        col <- regexpr("f", lines[[row]], fixed = TRUE)[[1L]]
+        expect_identical(member_labels(paste(c(declaration, lines), collapse = "\n"),
+                point = list(row = row, col = col)), name)
+    }
+    for (lines in list('obj[["f", 2]]', 'obj[["f" + suffix]]', c('obj[["f"', ", 2]]"),
+            "# obj[['f']]", '"obj[[\'f\']]"')) {
+        col <- regexpr("f", lines[[1L]], fixed = TRUE)[[1L]]
+        expect_length(member_labels(paste(c(declaration, lines), collapse = "\n"),
+                point = list(row = 1L, col = col)), 0L)
+    }
+})
+
+test_that("Bracket key completion respects unfinished keys and surrounding multiline strings", {
+    fields <- "obj <- list(fun = function(x) x)"
+    for (text in list(c('obj[["fu', "other <- 1"), 'obj[["fu]]()')) {
+        items <- member_items(paste(c(fields, text), collapse = "\n"), point = list(row = 1L, col = 8L))
+        expect_identical(items[[1L]]$textEdit$newText, '"fun"')
+        expect_equal(items[[1L]]$textEdit$range$end$character, 8L)
+    }
+    for (text in list(c("s <- 'text", 'obj[["fun"]]()', "'"), c("s <- 'text", 'obj[["fun"]]()'),
+            c('s <- r"(text', 'obj[["fun"]]()', ')"'))) {
+        expect_length(member_labels(paste(c(fields, text), collapse = "\n"), point = list(row = 2L, col = 8L)), 0L)
+    }
+    expect_identical(member_labels(paste(c(fields, "s <- 'text", "end'; obj[[\"fun\"]]()"), collapse = "\n"),
+            point = list(row = 2L, col = 13L)), "fun")
+    expect_identical(member_labels(paste(fields, 'obj[[r"(fun)"]]()', sep = "\n"),
+            point = list(row = 1L, col = 10L)), "fun")
+})
+
 test_that("Member snippets preserve R escapes in quoted method names", {
     label <- "run\\$task}`"
     code <- paste0("x <- list(", encodeString(label, quote = "`"), "=function() 1)\nx$")
@@ -211,7 +300,7 @@ test_that("R6 fluent APIs expose public inheritance without initialization", {
     )
     expect_identical(
         member_labels(paste0(code, "Child$new()$child()$")),
-        c("base", "child", "danger", "field", "initialize")
+        c("base", "child", "clone", "danger", "field", "initialize")
     )
     expect_identical(member_labels(paste0(code, "Child$new()$base()$")), "done")
     expect_length(member_labels(paste0(code, "Child$new()$danger$")), 0L)
@@ -228,23 +317,23 @@ test_that("R6 initialization exposes finite copied methods without executing cod
         "}, ready=function() self))\n"
     )
     expect_identical(member_labels(paste0(declarations, "Client$new(unknown)$")),
-        c("GET", "SET", "initialize", "ready"))
+        c("GET", "SET", "clone", "initialize", "ready"))
     expect_identical(member_labels(paste0(declarations, "Client$new(unknown)$ready()$")),
-        c("GET", "SET", "initialize", "ready"))
+        c("GET", "SET", "clone", "initialize", "ready"))
     expect_false(file.exists(marker))
 
     for (body in c("for (name in names(unknown)) self[[name]] <- unknown[[name]]",
             "methods <- list(run=function() NULL); for (name in unknown) self[[name]] <- methods[[name]]",
             "methods <- list(run=function() NULL); for (name in names(methods)) self[[name]] <- opaque()")) {
         code <- sprintf("Client <- R6::R6Class(\"Client\", lock_objects=FALSE, public=list(initialize=function() {%s}, ready=1))\nClient$new()$", body)
-        expect_identical(member_labels(code), c("initialize", "ready"))
+        expect_identical(member_labels(code), c("clone", "initialize", "ready"))
     }
     code <- paste0("Client <- R6::R6Class(\"Client\", lock_objects=FALSE, public=list(initialize=function(flag) {",
         "if (flag) {methods <- list(run=function() NULL); for (name in names(methods)) self[[name]] <- methods[[name]]}",
         "}, ready=1))\n")
-    expect_identical(member_labels(paste0(code, "Client$new(unknown)$")), c("initialize", "ready"))
-    expect_identical(member_labels(paste0(code, "Client$new(FALSE)$")), c("initialize", "ready"))
-    expect_identical(member_labels(paste0(code, "Client$new(TRUE)$")), c("initialize", "ready", "run"))
+    expect_identical(member_labels(paste0(code, "Client$new(unknown)$")), c("clone", "initialize", "ready"))
+    expect_identical(member_labels(paste0(code, "Client$new(FALSE)$")), c("clone", "initialize", "ready"))
+    expect_identical(member_labels(paste0(code, "Client$new(TRUE)$")), c("clone", "initialize", "ready", "run"))
 })
 
 test_that("Internal package R6 generators are available to exported factories", {
@@ -277,14 +366,14 @@ test_that("R6 initialization respects locking and ignores initializer return val
         for (body in c("self$extra <- 1",
                 "methods <- list(extra=function() NULL); for (name in names(methods)) self[[name]] <- methods[[name]]")) {
             code <- sprintf('Client <- R6::R6Class("Client"%s, public=list(initialize=function() {%s}, ready=1))\nClient$new()$', locking, body)
-            expect_identical(member_labels(code), c("initialize", "ready"))
+            expect_identical(member_labels(code), c("clone", "initialize", "ready"))
         }
     }
     for (body in c("self$extra <- 1; return(private)",
             "self$extra <- 1; return(invisible(NULL))", "self$extra <- 1; return(list(secret=1))",
             "self$extra <- 1; self <- private; return(self)", "return({self$extra <- 1; NULL})")) {
         code <- sprintf('Client <- R6::R6Class("Client", lock_objects=FALSE, public=list(initialize=function() {%s}), private=list(secret=1))\nClient$new()$', body)
-        expect_identical(member_labels(code), c("extra", "initialize"), info = body)
+        expect_identical(member_labels(code), c("clone", "extra", "initialize"), info = body)
     }
     for (body in c("self$run <- function(value=2) NULL; return(private)",
             "alias <- self; alias$run <- function(value=2) NULL; return(NULL)")) {
@@ -294,7 +383,7 @@ test_that("R6 initialization respects locking and ignores initializer return val
     code <- paste0('Client <- R6::R6Class("Client", lock_objects=FALSE, public=list(initialize=function(flag) {',
         "self$common <- 1; if(flag) {self$early <- 1; return(private)}; self$late <- 1; return(NULL)",
         "}), private=list(secret=1))\nClient$new(unknown)$")
-    expect_identical(member_labels(code), c("common", "initialize"))
+    expect_identical(member_labels(code), c("clone", "common", "initialize"))
     code <- paste0('Client <- R6::R6Class("Client", lock_objects=FALSE, public=list(initialize=function() {',
         "value <- if(TRUE) 42 else 0; self$answer <- value; return(private)",
         "}), private=list(secret=1))\nClient$new()$answer")
@@ -525,6 +614,18 @@ test_that("Runtime metadata skips deferred values and active getters", {
     expect_null(shape$fields$unsafe$type)
     expect_false(file.exists(marker))
     expect_identical(member_binding(env, "deferred")[[1L]], "deferred")
+})
+
+test_that("Metadata lookup resolves equivalent binding names in the current frame", {
+    name <- "caf\u00e9"
+    skip_if(is.na(iconv(name, to = "")), "Binding name is unavailable in this locale")
+    latin1 <- iconv(name, to = "latin1")
+    parent <- new.env(parent = emptyenv())
+    assign(name, 1L, parent)
+    child <- new.env(parent = parent)
+    expect_identical(member_binding(child, latin1), list("deferred", NULL))
+    assign(name, NULL, child)
+    expect_identical(member_binding(child, latin1), list("value", NULL))
 })
 
 test_that("Receiver roots take precedence over unrelated exports regardless of cache order", {

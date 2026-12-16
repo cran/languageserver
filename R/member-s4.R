@@ -1,6 +1,6 @@
 # S4 slot declarations are separate from dollar members. Read syntax and class
 # metadata only: never call new(), initialize(), validity or slot accessors.
-member_methods_intrinsics <- c("setClass", "setClassUnion", "representation", "prototype", "new", "slot")
+member_methods_intrinsics <- c("setRefClass", "setMethod", "setReplaceMethod", "signature", "setClass", "setClassUnion", "getClass", "representation", "prototype", "new", "slot")
 
 member_s4_unshadowed <- function(name, index, bindings) {
     if (name %in% names(bindings)) return(FALSE)
@@ -56,6 +56,23 @@ member_s4_arguments <- function(expr, first = "Class") {
     args
 }
 
+# S4_contains() exposes an S7 class's stored properties to an S4 child.
+# Keep the class descriptor with the inferred value so an intermediate name
+# works too, without registering a class or inspecting methods' live registry.
+member_s4_contains_bridge <- function(expr, index, bindings, budget) {
+    if (!"S4_contains" %in% member_s7_modes(index)$exports) return(member_value())
+    args <- member_s7_arguments(expr, c("class", "env"))
+    if (is.null(args$class) || !is.null(args$env)) return(member_value())
+    generator <- member_infer(args$class, index, bindings, budget = budget)
+    class <- generator$s7_generator
+    if (is.null(class) || any(vapply(class$properties, function(p) p$getter || p$setter, logical(1L)))) {
+        return(member_value())
+    }
+    value <- member_value(type = "character")
+    value$s4_contains <- class
+    value
+}
+
 member_s4_recipe <- function(expr, index, bindings) {
     if (member_head(expr, "<-") || member_head(expr, "=")) expr <- expr[[3L]]
     method <- member_s4_method(expr, index, bindings)
@@ -69,10 +86,16 @@ member_s4_recipe <- function(expr, index, bindings) {
         types <- member_s4_strings(members, index, bindings)
         return(list(name = name, union = as.list(types), virtual = TRUE, complete = length(types) <= 256L))
     }
-    slots <- list()
+    slots <- origins <- list()
     contains <- member_s4_strings(args$contains, index, bindings)
     complete <- is.null(args$contains) || length(contains) > 0L || identical(args$contains, character()) ||
         (member_s4_literal_call(args$contains, "c", index, bindings) && length(args$contains) == 1L)
+    bridge <- NULL
+    if (!complete && (is.symbol(args$contains) ||
+                identical(member_s7_method(args$contains, index, bindings), "S4_contains"))) {
+        bridge <- list(expr = args$contains, bindings = bindings)
+        complete <- TRUE
+    }
     declaration <- function(node, legacy = FALSE) {
         if (is.null(node) || identical(node, character())) return()
         values <- if (is.character(node)) {
@@ -99,6 +122,8 @@ member_s4_recipe <- function(expr, index, bindings) {
                 complete <<- FALSE
             } else if (nzchar(key)) {
                 slots[key] <<- list(type)
+                origin <- attr(node, "member_origins", exact = TRUE)[[as.character(i)]]
+                if (!is.null(origin)) origins[key] <<- list(origin)
             } else if (legacy) {
                 contains <<- union(contains, type)
             } else {
@@ -116,8 +141,13 @@ member_s4_recipe <- function(expr, index, bindings) {
     if (member_s4_literal_call(prototype, "list", index, bindings) || identical(member_s4_method(prototype, index, bindings), "prototype")) {
         defaults <- as.list(prototype)[-1L]
     }
-    list(name = name, slots = slots, contains = setdiff(contains, "VIRTUAL"),
+    recipe <- list(name = name, slots = slots, origins = origins, contains = setdiff(contains, "VIRTUAL"),
         virtual = "VIRTUAL" %in% contains, defaults = defaults, complete = complete)
+    hints <- roxygen_inference_hints(expr, "member_class_hints")$slot
+    if (length(hints)) recipe$slot_hints <- lapply(hints, member_class_hint, index, bindings)
+    recipe$bridge <- bridge
+    recipe$class_origin <- attr(expr, "class_origin", exact = TRUE)
+    recipe
 }
 
 member_s4_effect <- function(expr, index, bindings) {
@@ -126,7 +156,7 @@ member_s4_effect <- function(expr, index, bindings) {
     bindings
 }
 
-member_s4_descriptor <- function(name, index, bindings, package = NULL) {
+member_s4_descriptor <- function(name, index, bindings, package = NULL, budget = NULL) {
     if (!is.null(package)) {
         if (identical(package, index$package)) return(member_lookup(index$s4_classes, name))
         descriptor <- member_lookup(member_lookup(index$namespace_indices, package)$s4_classes, name)
@@ -140,14 +170,58 @@ member_s4_descriptor <- function(name, index, bindings, package = NULL) {
     declarations <- member_lookup(index$document_s4, name)
     for (item in rev(declarations)) {
         if (!member_before(item$end, at)) next
-        env <- bindings
-        env$.__member_position__ <- item$start
-        recipe <- member_s4_recipe(item$expr, index, env)
+        # A top-level declaration uses its own file scope. Caller-local class
+        # recipes and bindings can have different meanings at this read.
+        env <- list(.__member_position__ = item$start)
+        expr <- item$expr
+        if (!is.null(budget$origin_name) && !is.null(budget$document)) {
+            # Resolve the declaration at the version/position chosen by inference.
+            i <- member_history_position(budget$document$parse_data$member_data$items, item$end)
+            if (i) expr <- member_declaration_expr(budget$document, i, budget)
+        }
+        recipe <- member_s4_recipe(expr, index, env)
         if (!is.null(recipe)) return(recipe)
     }
     if (is.null(index$document_bindings)) return(member_lookup(index$s4_classes, name))
     member_lookup(index$attached_s4, name)
 }
+
+# .class2() orders S4 superclasses by distance, preserving declaration order
+# at a tie. A diamond keeps the closest occurrence of each superclass.
+member_s4_dispatch_path <- function(name, parents) {
+    if (any(!lengths(parents))) return(NULL)
+    inherited <- sort(unlist(unname(parents), use.names = TRUE) + 1, method = "radix")
+    inherited <- inherited[!duplicated(names(inherited))]
+    if (length(inherited) < 256L) c(stats::setNames(0, name), inherited)
+}
+
+member_s4_runtime_path <- function(record) {
+    name <- attr(record, "className", exact = TRUE)
+    extensions <- attr(record, "contains", exact = TRUE)
+    if (length(name) != 1L || !is.list(extensions) || length(extensions) > 256L) return(NULL)
+    # methods::extends(maybe = FALSE) tests the *body* of each extension
+    # predicate for literal TRUE. Never invoke a user-supplied predicate.
+    distances <- vapply(extensions, function(x) {
+        test <- attr(x, "test", exact = TRUE)
+        distance <- attr(x, "distance", exact = TRUE)
+        if (typeof(test) != "closure" || !is.numeric(distance) || length(distance) != 1L || !is.finite(distance)) return(NA_real_)
+        if (isTRUE(body(test))) distance else Inf
+    }, numeric(1L))
+    if (anyNA(distances) || (length(distances) && (is.null(names(distances)) || anyNA(names(distances)) ||
+                    any(!nzchar(names(distances)))))) return(NULL)
+    c(stats::setNames(0, as.character(name)), distances[is.finite(distances)])
+}
+
+member_s4_builtin_path <- local({
+    cache <- new.env(parent = emptyenv())
+    function(name) {
+        if (!exists(name, cache, inherits = FALSE)) {
+            record <- methods::getClassDef(name, where = asNamespace("methods"), inherits = FALSE)
+            cache[[name]] <- member_s4_runtime_path(record)
+        }
+        cache[[name]]
+    }
+})
 
 member_s4_shape <- function(name, index, bindings, package = NULL, trail = character(), budget = NULL) {
     if (!is.null(budget)) {
@@ -161,7 +235,7 @@ member_s4_shape <- function(name, index, bindings, package = NULL, trail = chara
     }
     identity <- paste(package, name, sep = "::")
     if (length(trail) > 32L || identity %in% trail) return(member_value(reason = "s4_cycle"))
-    descriptor <- member_s4_descriptor(name, index, bindings, package)
+    descriptor <- member_s4_descriptor(name, index, bindings, package, budget)
     if (is.null(descriptor) || isFALSE(descriptor$complete)) return(member_value(reason = "unknown_s4_class"))
     trail <- c(trail, identity)
     if (!is.null(descriptor$union)) {
@@ -171,34 +245,87 @@ member_s4_shape <- function(name, index, bindings, package = NULL, trail = chara
             member_s4_shape(as.character(type), index, bindings, if (is.null(owner)) package else owner, trail, budget)
         })))
     }
-    slots <- defaults <- list()
+    slots <- defaults <- origins <- list()
+    hints <- NULL
+    collect_path <- length(budget$resolving_hints) > 0L
+    if (collect_path) paths <- stats::setNames(vector("list", length(descriptor$contains)), descriptor$contains)
+    s7_parent <- NULL
+    if (!is.null(descriptor$bridge)) {
+        bridge <- descriptor$bridge
+        parent <- member_infer(bridge$expr, index, bridge$bindings, budget = budget)$s4_contains
+        if (is.null(parent)) return(member_value(reason = "unknown_s4_parent"))
+        s7_parent <- parent
+        inherited <- member_s7_shape(parent, bridge$bindings)
+        slots <- inherited$slot_types
+        defaults <- inherited$slots
+        hints <- parent$slot_hints
+        for (key in names(parent$properties)) origins[[key]] <- parent$properties[[key]]$origin
+    }
     for (parent in descriptor$contains) {
         # R's built-in storage classes contribute the data part of an S4
         # extension, rather than a user-defined slot inheritance recipe.
         if (parent %in% c("numeric", "integer", "double", "logical", "character", "complex", "raw", "list", "expression",
                 "function", "language", "matrix", "array")) {
             slots[".Data"] <- list(parent)
+            if (collect_path) paths[parent] <- list(member_s4_builtin_path(parent))
             next
         }
         if (parent %in% c("environment", "externalptr")) {
             slots[".xData"] <- list(parent)
+            if (collect_path) paths[parent] <- list(member_s4_builtin_path(paste0(".", parent)))
             next
         }
         inherited <- member_s4_shape(parent, index, bindings, package, trail, budget)
         if (is.null(inherited$slot_types)) return(member_value(reason = "unknown_s4_parent"))
+        if (collect_path) paths[parent] <- list(inherited$s4_class$dispatch_path)
+        bridge <- inherited$s4_class$s7_parent
+        if (!is.null(bridge)) {
+            s7_parent <- if (is.null(s7_parent) || identical(s7_parent, bridge)) bridge else FALSE
+        }
+        inherited_hints <- inherited$slot_hints
+        if (length(hints) || length(inherited_hints)) {
+            for (key in intersect(names(slots), names(inherited$slot_types))) {
+                if (!identical(hints[[key]], inherited_hints[[key]])) inherited_hints[[key]] <- FALSE
+            }
+            hints[names(inherited_hints)] <- inherited_hints
+        }
         slots <- utils::modifyList(slots, inherited$slot_types)
+        origins[names(inherited$slot_origins)] <- inherited$slot_origins
         if (!is.null(inherited$slots)) defaults <- utils::modifyList(defaults, inherited$slots)
     }
     slots <- utils::modifyList(slots, descriptor$slots)
+    if (length(hints)) hints[names(descriptor$slots)] <- NULL
+    if (length(descriptor$slot_hints)) hints[names(descriptor$slot_hints)] <- descriptor$slot_hints
+    origins[names(descriptor$slots)] <- NULL
+    origins[names(descriptor$origins)] <- descriptor$origins
     if (length(slots) > 256L) return(member_value(reason = "s4_slot_limit"))
     for (slot in intersect(names(descriptor$defaults), names(slots))) {
         # Prototype declarations supply syntax, not evaluated default objects.
         if (identical(descriptor$defaults[[slot]], quote(expr = ))) next
-        defaults[slot] <- list(member_value(binding_expr = descriptor$defaults[[slot]], binding_env = bindings))
+        expr <- descriptor$defaults[[slot]]
+        defaults[[slot]] <- if (is.null(expr)) member_literal(NULL) else member_value(binding_expr = expr, binding_env = bindings)
     }
     owner <- if (is.null(descriptor$package)) package else descriptor$package
-    member_value(type = name, s4_class = list(name = name, package = owner),
-        slot_types = slots, slots = defaults)
+    result <- member_value(type = name, s4_class = list(name = name, package = owner), slot_types = slots, slots = defaults)
+    if (collect_path) {
+        result$s4_class$dispatch_path <- if (!is.null(descriptor$dispatch_path)) {
+            descriptor$dispatch_path
+        } else if ((!is.null(descriptor$defaults) || length(descriptor$contains)) && is.null(descriptor$bridge)) {
+            member_s4_dispatch_path(name, paths)
+        }
+    }
+    result$s4_class$origin <- descriptor$class_origin
+    result$s4_class$s7_parent <- s7_parent
+    if (length(origins)) result$slot_origins <- origins
+    if (length(hints)) {
+        # Two parents can document one slot differently. Only the child's own
+        # declaration can disambiguate it; concrete slot classes always win.
+        keys <- intersect(names(slots), names(hints))
+        unconstrained <- vapply(slots[keys], function(type) identical(as.character(type), "ANY"), logical(1L))
+        hints <- hints[keys[unconstrained]]
+        if (length(hints)) result$slot_hints <- hints
+    }
+    result
 }
 
 member_s4_types <- function(types, package = NULL) {
@@ -238,6 +365,10 @@ member_s4_slot <- function(value, name, index, bindings, budget = NULL) {
         on.exit(budget$s4_slots <- trail)
         actual <- member_infer(actual$binding_expr, index, actual$binding_env, budget = budget)
     }
+    hint <- value$slot_hints[[name]]
+    if (is.list(hint)) {
+        return(member_refine_class_hint(if (is.null(actual)) member_value() else actual, hint, index, budget))
+    }
     if (!is.null(actual) && (length(actual$type) || !is.null(actual$function_expr))) return(actual)
     shapes <- lapply(member_s4_types(type, value$s4_class$package), function(class) {
         package <- attr(class, "package", exact = TRUE)
@@ -261,7 +392,7 @@ member_s4_construct <- function(class, actuals, index, bindings, budget = NULL) 
     value
 }
 
-member_s4_runtime_descriptor <- function(value) {
+member_s4_runtime_descriptor <- function(value, dispatch = FALSE) {
     name <- attr(value, "className", exact = TRUE)
     slots <- attr(value, "slots", exact = TRUE)
     if (!is.character(name) || length(name) != 1L || !is.list(slots) || length(slots) > 256L) return(NULL)
@@ -277,8 +408,12 @@ member_s4_runtime_descriptor <- function(value) {
     })
     # Installed descriptors already include inherited slots. Their prototypes
     # and initialization methods are not read or invoked to guess slot values.
-    list(name = as.character(name), package = attr(name, "package", exact = TRUE), slots = slots, contains = character(),
+    descriptor <- list(name = as.character(name), package = attr(name, "package", exact = TRUE), slots = slots, contains = character(),
         virtual = isTRUE(attr(value, "virtual", exact = TRUE)), complete = TRUE)
+    # Keep ancestry once in the defining namespace's class catalog. An
+    # instance snapshot or slot dependency needs only the structural record.
+    if (dispatch) descriptor$dispatch_path <- member_s4_runtime_path(value)
+    descriptor
 }
 
 # Static instances store ordinary slots as attributes. Read their already
@@ -381,6 +516,16 @@ member_s4_dependencies <- function(classes, references = list()) {
 member_s4_call <- function(expr, index, bindings, budget) {
     method <- member_s4_method(expr, index, bindings)
     if (is.null(method)) return(NULL)
+    if (method == "getClass") {
+        args <- tryCatch(match.call(methods::getClass, expr), error = function(e) NULL)
+        if (length(args) != 2L || !is.character(args$Class) || length(args$Class) != 1L ||
+                is.na(args$Class) || !nzchar(args$Class)) return(NULL)
+        descriptor <- member_s7_s4_spec(list(name = args$Class), index, bindings, budget)
+        if (is.null(descriptor)) return(NULL)
+        definition <- member_s4_shape("classRepresentation", index, bindings, "methods", budget = budget)
+        definition$s7_descriptor <- descriptor
+        return(definition)
+    }
     if (method == "setClass") {
         recipe <- member_s4_recipe(expr, index, bindings)
         return(if (is.null(recipe)) member_value() else member_value(
@@ -392,6 +537,10 @@ member_s4_call <- function(expr, index, bindings, budget) {
         name <- if (!is.null(args$name)) args$name else if (length(args) >= 2L) args[[2L]]
         if (!is.character(name) || length(name) != 1L) return(member_value())
         value <- member_infer(args$object, index, bindings, budget = budget)
+        if (identical(value$reason, "type_hint_union")) {
+            return(member_possible_result(lapply(value$possible_returns, member_s4_slot, name = name,
+                        index = index, bindings = bindings, budget = budget), closed = TRUE))
+        }
         return(member_s4_slot(value, name, index, bindings, budget))
     }
     if (method != "new") return(NULL)

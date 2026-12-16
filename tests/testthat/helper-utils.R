@@ -25,23 +25,23 @@ flatten_document_symbols <- function(symbols) {
     }), recursive = FALSE, use.names = FALSE)
 }
 
-language_client <- function(working_dir = withr::local_tempdir(.local_envir = parent.frame()), workspace_folders = NULL, diagnostics = FALSE, capabilities = NULL, lib_paths = NULL) {
-
-    if (nzchar(Sys.getenv("R_LANGSVR_LOG"))) {
-        script <- sprintf(
-            "options(languageserver.formatting_style = NULL); languageserver::run(debug = '%s')",
-            normalizePath(Sys.getenv("R_LANGSVR_LOG"), "/", mustWork = FALSE))
-    } else {
-        script <- "options(languageserver.formatting_style = NULL); languageserver::run()"
+language_client_script <- function(lib_paths, log_path) {
+    run <- "languageserver::run()"
+    if (nzchar(log_path)) {
+        run <- sprintf("languageserver::run(debug = %s)", deparse1(normalizePath(log_path, "/", mustWork = FALSE)))
     }
+    script <- c("options(languageserver.formatting_style = NULL)", run)
     if (!is.null(lib_paths)) {
         # Apply explicit test paths after inherited startup profiles, which
         # can otherwise restore the check worker's original library paths.
-        # Retain the server's dependency paths rather than copying a worker's
-        # temporary proxy library into a standalone R process.
-        script <- paste0(".libPaths(c(", paste(deparse(lib_paths), collapse = "\n"), ", .libPaths())); ", script)
+        # Keep the entire -e argument on one line on Windows.
+        script <- c(sprintf(".libPaths(c(%s, .libPaths()))", deparse1(lib_paths)), script)
     }
+    paste(script, collapse = "; ")
+}
 
+language_client <- function(working_dir = withr::local_tempdir(.local_envir = parent.frame()), workspace_folders = NULL, diagnostics = FALSE, capabilities = NULL, lib_paths = NULL, client_info = NULL) {
+    script <- language_client_script(lib_paths, Sys.getenv("R_LANGSVR_LOG"))
     client <- LanguageClient$new(
         file.path(R.home("bin"), "R"), c("--no-echo", "-e", script))
 
@@ -53,7 +53,8 @@ language_client <- function(working_dir = withr::local_tempdir(.local_envir = pa
         }
     )
 
-    client$start(working_dir = working_dir, workspace_folders = workspace_folders, capabilities = capabilities)
+    client$start(working_dir = working_dir, workspace_folders = workspace_folders,
+        capabilities = capabilities, client_info = client_info)
     client$catch_callback_error <- FALSE
     # initialize request
     data <- tryCatch(client$fetch(blocking = TRUE), error = function(e) {
@@ -65,13 +66,14 @@ language_client <- function(working_dir = withr::local_tempdir(.local_envir = pa
     client %>% notify(
         "workspace/didChangeConfiguration", list(settings = list(diagnostics = diagnostics)))
     withr::defer_parent({
-        client %>% respond("shutdown", NULL, retry = FALSE)
         if (client$process$is_alive()) {
+            client %>% respond("shutdown", NULL, retry = FALSE)
+            client %>% notify("exit")
             if (identical(Sys.getenv("R_COVR"), "true")) {
                 client$process$wait()
             } else {
                 client$process$wait(1000)
-                client$process$kill()
+                if (client$process$is_alive()) client$process$kill()
             }
         }
     })
@@ -87,7 +89,7 @@ notify <- function(client, method, params = NULL) {
 
 did_open <- function(client, path, uri = path_to_uri(path), text = NULL, languageId = NULL) {
     if (is.null(text)) {
-        text <- stringi::stri_read_lines(path)
+        text <- read_text_lines(path)
     }
     text <- paste0(text, collapse = "\n")
 
@@ -119,7 +121,7 @@ did_save <- function(client, path, uri = path_to_uri(path), text = NULL) {
     )
     if (includeText) {
         if (is.null(text)) {
-            text <- stringi::stri_read_lines(path)
+            text <- read_text_lines(path)
         }
         text <- paste0(text, collapse = "\n")
         params <- list(textDocument = list(uri = uri), text = text)
@@ -137,13 +139,16 @@ did_save <- function(client, path, uri = path_to_uri(path), text = NULL) {
 
 respond <- function(client, method, params, timeout, allow_error = FALSE,
     retry = TRUE, retry_when = function(result) length(result) == 0) {
+    # Shutdown has a null response, but must complete before sending exit.
+    if (method == "shutdown") retry <- FALSE
     if (missing(timeout)) {
+        # A first request can wait for cold metadata workers. Shared CI
+        # runners vary in speed by 30% or more between runs, so these limits
+        # leave room; a healthy server answers long before they expire.
         if (Sys.getenv("R_COVR", "") == "true") {
-            # Instrumented parse and metadata workers can exceed 30 seconds
-            # when several test processes start them on a shared runner.
-            timeout <- 60
+            timeout <- 120
         } else {
-            timeout <- 10
+            timeout <- 30
         }
     }
     deadline <- Sys.time() + timeout
@@ -172,10 +177,6 @@ respond <- function(client, method, params, timeout, allow_error = FALSE,
         request <- client$request(method, params)
         id <- request_id_key(request$id)
         client$deliver(request, callback = cb)
-        if (method == "shutdown") {
-            # do not expect the server returns anything
-            return(NULL)
-        }
         while (!isTRUE(storage$done)) {
             remaining <- as.numeric(difftime(deadline, Sys.time(), units = "secs"))
             if (remaining < 0) {

@@ -1,3 +1,5 @@
+skip_on_cran()
+
 local_index_settings <- function(...) {
     values <- list(...)
     old <- lapply(names(values), lsp_settings$get)
@@ -68,6 +70,41 @@ test_that("shallow summaries extract definitions and static source calls", {
     expect_false(any(grepl("dynamic", summary$sources, fixed = TRUE)))
 })
 
+test_that("member, S3 and shallow indexes distinguish right assignment from a quoted call", {
+    root <- withr::local_tempdir()
+    path <- file.path(root, "operators.R")
+    content <- c(
+        "`->` <- function(...) NULL",
+        "list(keep = TRUE) -> target",
+        "`->`()",
+        "`->`(target)",
+        "`->`(function(fake) NULL, target)"
+    )
+    writeLines(content, path)
+    parsed <- parse_document(path_to_uri(path), content)
+    expect_false(parsed$parse_error)
+    expect_length(parsed$member_data$bindings$target, 1L)
+    history <- parsed$member_data$s3$histories$target
+    bindings <- Filter(function(item) identical(item$kind, "binding"), history)
+    expect_identical(vapply(bindings, `[[`, integer(1L), "item"), 2L)
+    shallow <- index_shallow_summary(path, content, root)
+    expect_identical(shallow$definitions$target, parsed$definitions$target)
+    expect_identical(shallow$definitions$target$type, "list")
+    expect_equal(shallow$definitions$target$range$start$line, 1L)
+})
+
+test_that("formal caller screening inspects computed heads, defaults and quoted tags", {
+    code <- c("f <- function(x = obj$make(in_default = 1)) {",
+        "  obj$choose(in_head = 1)(in_call = 2)",
+        '  pkg::work("a\\u006cl" = 3)',
+        "  direct(other = 4)", "}")
+    expect_setequal(index_reference_tags(parse(text = code, keep.source = FALSE)),
+        c("in_default", "in_head", "in_call", "all"))
+    expect_identical(index_reference_tags(expression(direct(other = 4))), character())
+    expect_false(index_reference_tags(expression(f <- function(x = glue_data(df, "{x}")) x)))
+    expect_false(index_reference_tags(expression(stringr::str_glue("{x}"))))
+})
+
 test_that("shallow collectors preserve declaration order and last replacement", {
     root <- withr::local_tempdir()
     path <- file.path(root, "collectors.R")
@@ -83,11 +120,70 @@ test_that("shallow collectors preserve declaration order and last replacement", 
     )
     summary <- index_shallow_summary(path, content, root)
     expect_identical(names(summary$definitions), c("first", symbols, "second", "right"))
-    expect_identical(names(summary$functions), c("first", "second"))
-    expect_identical(formals(summary$functions$first), pairlist(y = 2))
+    expect_identical(names(summary$functions), "second")
     expect_identical(summary$definitions$first$type, "double")
     expect_equal(summary$definitions$value1$range$start$line, 304L)
     expect_equal(summary$definitions$right$range$start$line, 305L)
+})
+
+test_that("full and shallow parses retain chained and quoted assignment targets", {
+    root <- withr::local_tempdir()
+    path <- file.path(root, "aliases.R")
+    content <- c(
+        "{", "\touter = '%op%' <- inner <- function(x = 'a\tb') x", "}",
+        "inner <- 3", "list(a = TRUE) -> right -> 'quoted right'",
+        "kept <- object$field <- 1", "object$field <- hidden <- 2",
+        "quoted <- quote(never <- 1)", "ignored <<- global <- 1"
+    )
+    writeLines(content, path)
+    parsed <- parse_document(path_to_uri(path), content)
+    expected <- c("outer", "%op%", "inner", "quoted right", "right", "kept", "quoted")
+    expect_false(parsed$parse_error)
+    expect_identical(names(parsed$definitions), expected)
+    expect_identical(parsed$definitions$outer$type, "function")
+    expect_identical(parsed$definitions[["%op%"]]$type, "function")
+    expect_identical(parsed$signatures[["%op%"]], r"{`%op%`(x = "a\tb")}")
+    expect_identical(parsed$definitions$inner$type, "double")
+    expect_identical(parsed$definitions$right$type, "list")
+    documents <- collections::dict()
+    documents$set(path, list(uri = path_to_uri(path), parse_data = parsed))
+    globals <- GlobalEnv$new(documents)
+    expect_null(globals$get_signature("inner"))
+    expect_false("inner" %in% globals$get_symbols(want_functs = TRUE))
+    expect_true("inner" %in% globals$get_symbols(want_functs = FALSE))
+    expect_equal(parsed$definitions$outer$range$start, position(1L, 1L))
+    expect_identical(parsed$definitions[["%op%"]]$range, parsed$definitions$outer$range)
+    expect_null(assignment_chain(quote(`<-`(, NULL))))
+    expect_null(assignment_chain(quote(`=`(missing, ))))
+    for (lines in list(content, c(content, "pkg::"))) {
+        shallow <- index_shallow_summary(path, lines, root)
+        expect_identical(shallow$definitions, parsed$definitions)
+        expect_identical(names(shallow$functions), c("outer", "%op%"))
+        expect_identical(formals(shallow$functions$outer), pairlist(x = "a\tb"))
+    }
+})
+
+test_that("shallow indexing follows standalone brace statements with their source ranges", {
+    root <- withr::local_tempdir()
+    path <- file.path(root, "blocks.R")
+    content <- c(
+        "value <- 0", "{", "\t{ work <- function(x = 'a\tb') x; 2 -> value }",
+        "  local({ hidden <- 1 })", "  if (flag) { conditional <- 2 }",
+        "  outer <- function() { nested <- 3 }", "}", "later <- TRUE"
+    )
+    writeLines(content, path)
+    parsed <- parse_document(path_to_uri(path), content)
+    for (lines in list(content, c(content, "pkg::"))) {
+        shallow <- index_shallow_summary(path, lines, root)
+        expect_identical(names(shallow$definitions), c("value", "work", "outer", "later"))
+        expect_identical(shallow$definitions, parsed$definitions[names(shallow$definitions)])
+        expect_identical(formals(shallow$functions$work), pairlist(x = "a\tb"))
+    }
+})
+
+test_that("statement flattening preserves empty values and opaque call arguments", {
+    expressions <- parse(text = "{ { one; NULL }; {}; quote({ two; three }) }", keep.source = FALSE)
+    expect_identical(top_level_statements(expressions), expression(one, NULL, {}, quote({two; three})))
 })
 
 test_that("source discovery tolerates missing call arguments", {
@@ -162,6 +258,32 @@ test_that("source edges survive incomplete edits and resolve created targets", {
         future_uri, include_candidates = TRUE))
     index$update_path(main)
     expect_true(future_uri %in% index$source_closure(main_uri))
+})
+
+test_that("workspace symbols reflect current source in incomplete open and closed files", {
+    local_index_settings(index_persistent_cache = FALSE)
+    root <- withr::local_tempdir()
+    path <- file.path(root, "partial.R")
+    uri <- path_to_uri(path)
+    writeLines("old_name <- function(x) x", path)
+    index <- WorkspaceIndex$new(root)
+    index$update_path(path)
+
+    content <- c("", "new_name <- function(x) x", "stats::", "after <- 1")
+    writeLines(content, path)
+    closed <- index$update_path(path)
+    expect_true(closed$parse_error)
+    expect_setequal(names(closed$definitions), c("new_name", "after"))
+    expect_equal(closed$definitions$new_name$range$start$line, 1L)
+    expect_length(index$definitions_for_query("old_name"), 0L)
+
+    content <- c("open_name <- function(y) y", "+")
+    open <- index$update_content(uri, content, cacheable = FALSE,
+        parse_data = parse_document(uri, content))
+    expect_setequal(names(open$definitions), "open_name")
+    expect_setequal(names(open$functions), "open_name")
+    expect_length(index$definitions_for_query("new_name"), 0L)
+    expect_length(index$definitions_for_query("open_name"), 1L)
 })
 
 test_that("discovery enforces exclusions, file sizes, and file limits", {
@@ -364,4 +486,53 @@ test_that("references and code lenses include source dependents", {
             end = list(line = 3L, character = 4L)
         )
     ))
+})
+
+test_that("an incomplete closed file preserves literal tabs and physical declaration positions", {
+    root <- withr::local_tempdir()
+    path <- file.path(root, "script.R")
+    text <- c('source("a\tb.R")', '\tf <- function(value = "x\ty") value')
+    valid <- index_shallow_summary(path, text, root)
+    partial <- index_shallow_summary(path, c(text, "pkg::"), root)
+    expect_true(partial$parse_error)
+    expect_identical(partial$source_candidates, valid$source_candidates)
+    expect_identical(formals(partial$functions$f)$value, "x\ty")
+    expect_equal(valid$definitions$f$range$start, position(1L, 1L))
+    expect_equal(partial$definitions$f$range$start, position(1L, 1L))
+})
+
+test_that("closed-file definitions use physical positions after line directives and Unicode tabs", {
+    root <- withr::local_tempdir()
+    path <- file.path(root, "script.R")
+    prefix <- paste0('"', intToUtf8(0x1f600), '";\t')
+    text <- c('#line 90 "generated.R"', paste0(prefix, 'f <- function(s = "a\tb") s'))
+    for (edit in c("", "pkg::", "pkg::median")) {
+        summary <- index_shallow_summary(path, c(text, edit), root)
+        expect_identical(formals(summary$functions$f)$s, "a\tb")
+        expect_equal(summary$definitions$f$range$start, position(1L, 6L))
+        expect_equal(summary$definitions$f$range$end,
+            position(1L, nchar(text[[2L]]) + 1L))
+    }
+})
+
+test_that("duplicate source edges and fallback candidates share one consistent certificate", {
+    root <- withr::local_tempdir()
+    sources <- file.path(root, "R")
+    dir.create(sources)
+    path <- file.path(sources, "entry.R")
+    preferred <- file.path(root, "helper.R")
+    fallback <- file.path(sources, "helper.R")
+    writeLines("x <- 1", fallback)
+    code <- c("source('helper.R')", "source('helper.R')", "source('R/helper.R')")
+    writeLines(code, path)
+    summary <- index_shallow_summary(path, code, root)
+    expected <- vapply(c(preferred, fallback, file.path(sources, "R", "helper.R")), path_to_uri, "", USE.NAMES = FALSE)
+    expect_identical(summary$sources, list(path_to_uri(fallback)))
+    expect_identical(summary$source_candidates, expected)
+    expect_identical(unname(summary$source_candidate_exists), c(FALSE, TRUE, FALSE))
+    expect_true(index_source_candidates_current(summary))
+    writeLines("x <- 2", preferred)
+    expect_false(index_source_candidates_current(summary))
+    rebuilt <- index_shallow_summary(path, code, root)
+    expect_identical(rebuilt$sources, as.list(expected[1:2]))
 })

@@ -15,7 +15,30 @@ member_is_r6_call <- function(expr, index, bindings) {
         isTRUE(index$r6_attached)
 }
 
-member_r6_shape <- function(expr, index, bindings, budget, depth = 0L, trail = character()) {
+# The public controls of a source-declared generator. Keep their formals
+# independent of the class being inferred. Calling a control in the editor
+# must never mutate a generator or register a debugger.
+member_r6_generator_controls <- local({
+    signatures <- lapply(list(
+        set = quote(function(which = NULL, name = NULL, value, overwrite = FALSE) NULL),
+        lock = quote(function() TRUE), unlock = quote(function() FALSE),
+        is_locked = quote(function() .result), debug = quote(function(name) .result),
+        undebug = quote(function(name) .result)
+    ), member_strip_srcref)
+    methods <- lapply(names(signatures), function(name) {
+        member_value(type = "function", function_expr = signatures[[name]],
+            closure = if (name %in% c("is_locked", "debug", "undebug")) {
+                list(.result = member_value(type = if (name == "is_locked") "logical" else "character"))
+            })
+    })
+    stats::setNames(methods, names(signatures))
+})
+
+# A quoted function carries a reference to this entire file when the package
+# keeps source. Synthetic methods become part of serialized receiver caches.
+member_r6_clone_signature <- member_strip_srcref(quote(function(deep = FALSE) NULL))
+
+member_r6_shape <- function(expr, index, bindings, budget, depth = 0L, trail = character(), runtime = FALSE) {
     infer <- function(expr) {
         member_infer(expr, index, bindings,
             budget = budget, depth = depth + 1L, trail = trail)
@@ -30,11 +53,26 @@ member_r6_shape <- function(expr, index, bindings, budget, depth = 0L, trail = c
     }
     class <- list(name = if (is.character(classname) && length(classname) == 1L) classname else NULL,
         package = if (is.null(index$document_bindings)) index$package else "")
+    class$origin <- attr(expr, "class_origin", exact = TRUE)
     active <- args$active
     inherited <- member_value()
     if (!is.null(args$inherit)) {
         generator <- infer(args$inherit)
         inherited <- generator$fields$new$result_shape
+    }
+    # R6's class argument controls the class attribute on instances; public
+    # fields and methods are available on the environment in either case.
+    position <- match("class", names(args))
+    if (is.na(position) && length(args) >= 7L && (is.null(names(args)) || any(!nzchar(names(args))))) {
+        params <- formals(R6::R6Class)
+        position <- match("class", names(params)[s3_match_arguments(params, args)])
+    }
+    if (!is.na(position)) {
+        flag <- if (is.logical(args[[position]])) args[[position]] else infer(args[[position]])$literal
+        if (!isTRUE(flag)) class$classed <- if (isFALSE(flag)) FALSE else NA
+    }
+    if ((!is.null(args$inherit) && is.null(inherited$r6_class)) || isTRUE(inherited$r6_class$incomplete_parents)) {
+        class$incomplete_parents <- TRUE
     }
     # A method does not store its `private` and `super` contexts. Each level
     # of the inheritance chain is kept once (`r6_layers`), and the contexts of
@@ -44,6 +82,13 @@ member_r6_shape <- function(expr, index, bindings, budget, depth = 0L, trail = c
     fields <- if (is.null(inherited$fields)) list() else inherited$fields
     bindings_public <- inherited$r6_bindings
     bindings_private <- inherited$r6_private$r6_bindings
+    hints <- roxygen_inference_hints(expr, "member_class_hints")
+    documented <- !is.null(hints) || !is.null(attr(expr, "member_type_names", exact = TRUE)) || isTRUE(inherited$r6_documented)
+    class_params <- field_params <- NULL
+    if (!is.null(hints)) {
+        class_params <- member_r6_doc_params(hints$params, attr(hints, "roxygen_documented", exact = TRUE), index, bindings)
+        field_params <- member_r6_doc_params(hints$field, attr(hints, "roxygen_documented_fields", exact = TRUE), index, bindings)
+    }
     # Private fields are available inside methods, outside the public surface.
     private <- if (is.null(inherited$r6_private$fields)) list() else inherited$r6_private$fields
     declared <- logical()
@@ -54,17 +99,22 @@ member_r6_shape <- function(expr, index, bindings, budget, depth = 0L, trail = c
         values <- as.list(node)[-1L]
         for (name in names(values)) {
             value <- infer(values[[name]])
-            value$r6_owner <- class
-            value$r6_member_kind <- paste(section,
-                if (!is.null(value$function_expr) || "function" %in% value$type) "method" else "field")
-            if (!is.null(value$function_expr)) {
-                value$r6_owner_level <- level
-                value$receiver_name <- "self"
-                value$closure$self <- NULL
-                if (section == "public") value$closure$private <- NULL
-                value$closure$super <- NULL
-                if ("super" %in% member_syntax_names(value$function_expr)) value$r6_uses_super <- TRUE
+            if (documented) {
+                parent <- if (section == "public") inherited$fields[[name]] else inherited$r6_private$fields[[name]]
+                if (!is.null(value$function_expr)) {
+                    value <- member_r6_document_method(value, name, class_params, field_params, parent, index, bindings)
+                } else {
+                    hint <- if (name %in% names(field_params)) field_params[[name]]$r6_hint else if (
+                        !identical(parent$r6_member_kind, "active binding")) parent$r6_field_hint
+                    value <- member_r6_field_default(value, hint, is.null(values[[name]]))
+                }
             }
+            if (identical(budget$origin_name, name) ||
+                    (section == "public" && name == "initialize" && identical(budget$origin_name, "new"))) {
+                origin <- attr(node, "member_origins", exact = TRUE)[[as.character(match(name, names(values)))]]
+                if (!is.null(origin)) value$origin <- origin
+            }
+            value <- member_r6_declared_field(value, class, section, level)
             if (section == "public") {
                 fields[name] <- list(value)
                 bindings_public[name] <- if (is.null(value$function_expr)) "data" else "method"
@@ -77,8 +127,23 @@ member_r6_shape <- function(expr, index, bindings, budget, depth = 0L, trail = c
         }
     }
     if (member_head(active, "list")) {
-        for (name in names(as.list(active)[-1L])) {
+        getters <- as.list(active)[-1L]
+        for (name in names(getters)) {
             value <- member_value(reason = "active_property")
+            if (documented) {
+                hint <- field_params[[name]]$r6_hint
+                if (is.null(hint)) {
+                    returns <- roxygen_inference_hints(getters[[name]])$returns
+                    hint <- member_class_hint(returns, index, bindings)
+                }
+                if (is.null(hint) && !name %in% names(field_params) && identical(inherited$fields[[name]]$r6_member_kind, "active binding")) {
+                    hint <- inherited$fields[[name]]$r6_field_hint
+                }
+                value <- member_r6_field_default(value, hint)
+            }
+            if (identical(budget$origin_name, name)) {
+                value$origin <- attr(active, "member_origins", exact = TRUE)[[as.character(match(name, names(active)[-1L]))]]
+            }
             value$r6_owner <- class
             value$r6_member_kind <- "active binding"
             fields[name] <- list(value)
@@ -94,21 +159,38 @@ member_r6_shape <- function(expr, index, bindings, budget, depth = 0L, trail = c
         r6_private = member_r6_private_value(private, class, locked, bindings_private),
         r6_class = class, r6_role = "instance")
     instance$r6_level <- level
+    if (documented) instance$r6_documented <- TRUE
+    if (isFALSE(args$portable)) instance$r6_nonportable <- TRUE
     if (length(layers)) instance$r6_layers <- layers
     if (length(declared)) instance$r6_declared <- declared
     if (length(declared_private)) instance$r6_declared_private <- declared_private
     instance$r6_locked <- locked
     instance$r6_bindings <- bindings_public
-    instance$r6_cloneable <- !isFALSE(args$cloneable) &&
-        !isFALSE(inherited$r6_cloneable)
+    has_parent <- !is.null(args$inherit) && !identical(args$inherit, quote(NULL))
+    cloneable <- if (is.null(args$cloneable)) TRUE else infer(args$cloneable)$literal
+    instance$r6_cloneable <- isTRUE(cloneable) &&
+        (!has_parent || isTRUE(inherited$r6_cloneable))
+    if (!runtime) {
+        if (!instance$r6_cloneable && !(isFALSE(cloneable) && isFALSE(inherited$r6_cloneable))) {
+            instance$fields$clone <- NULL
+            instance$r6_bindings <- instance$r6_bindings[names(instance$r6_bindings) != "clone"]
+        } else if (instance$r6_cloneable) {
+            instance$fields$clone <- member_value(type = "function", function_expr = member_r6_clone_signature,
+                r6_class = class, r6_role = "clone")
+            instance$r6_bindings["clone"] <- "method"
+            # Give the generated method a stable position across branches.
+            # Declaration order of the user's own fields distinguishes some
+            # inherited method tables when receivers are joined.
+            instance$r6_declared <- c(clone = TRUE, instance$r6_declared)
+        }
+    }
     # new() forwards its arguments to the public (possibly inherited)
     # initialize method. Preserve defaults as syntax, without evaluating them.
-    unknown_parent <- !is.null(args$inherit) && !identical(args$inherit, quote(NULL)) &&
-        is.null(inherited$r6_class)
+    unknown_parent <- has_parent && is.null(inherited$r6_class)
     initialize <- fields$initialize
     has_initializer <- !is.null(initialize) &&
         (!length(initialize$type) || "function" %in% initialize$type)
-    constructor <- if (has_initializer || unknown_parent) quote(function(...) NULL) else quote(function() NULL)
+    constructor <- member_function_syntax(if (has_initializer || unknown_parent) any_args_function else null_function)
     if (member_head(fields$initialize$function_expr, "function")) {
         constructor[[2L]] <- fields$initialize$function_expr[[2L]]
     }
@@ -117,11 +199,146 @@ member_r6_shape <- function(expr, index, bindings, budget, depth = 0L, trail = c
         r6_class = class, r6_role = "constructor"
     )), r6_class = class, r6_role = "generator")
     generator$fields$new$r6_initialize <- fields$initialize
+    if (length(class_params)) generator$r6_class_params <- class_params
+    if (member_head(initialize$function_expr, "function")) generator$fields$new$origin <- initialize$origin
+    if (!runtime) {
+        generator$fields <- c(generator$fields, member_r6_generator_controls)
+        locked <- if (is.null(args$lock_class)) FALSE else infer(args$lock_class)$literal
+        generator$r6_class_locked <- if (is.logical(locked) && length(locked) == 1L) locked else NA
+    }
     generator
+}
+
+# A direct control call mutates its receiver before an assignment binds its
+# return value. Stop at other calls: their arguments may never be forced.
+member_r6_control <- function(expr) {
+    if (!is.call(expr)) return(NULL)
+    head <- expr[[1L]]
+    if (length(expr) == 3L && (identical(head, quote(`<-`)) || identical(head, quote(`=`)))) {
+        if (!is.call(expr[[3L]])) return(NULL)
+        expr <- expr[[3L]]
+        head <- expr[[1L]]
+    }
+    while (identical(head, quote(`(`)) && length(expr) == 2L) {
+        if (!is.call(expr[[2L]])) return(NULL)
+        expr <- expr[[2L]]
+        head <- expr[[1L]]
+    }
+    if (!is.call(head) || length(head) != 3L || !is.symbol(head[[2L]]) ||
+            !(member_head(head, "$") || (member_head(head, "[[") && is.character(head[[3L]]))) ||
+            !isTRUE(member_name(head[[3L]]) %in% c("set", "lock", "unlock"))) return(NULL)
+    list(receiver = as.character(head[[2L]]), call = expr)
+}
+
+member_r6_conditional_controls <- function(expr) {
+    if (!is.call(expr) || !is.symbol(expr[[1L]]) ||
+            !as.character(expr[[1L]]) %in% c("if", "for", "while", "repeat") ||
+            !any(c("set", "lock", "unlock") %in% member_syntax_names(expr))) return(character())
+    receivers <- character()
+    member_walk(expr, function(node) {
+        control <- member_r6_control(node)
+        if (!is.null(control)) receivers <<- union(receivers, control$receiver)
+    }, descend_functions = FALSE)
+    receivers
+}
+
+member_r6_apply_control <- function(generator, expr, index, bindings, budget) {
+    if (is.null(generator$r6_class_locked)) return(generator)
+    uncertain <- member_value(reason = "unknown_r6_registration")
+    if (is.null(expr)) return(uncertain)
+    method <- member_name(expr[[1L]][[3L]])
+    if (method != "set") {
+        if (length(expr) == 1L) generator$r6_class_locked <- method == "lock"
+        return(generator)
+    }
+    if (isTRUE(generator$r6_class_locked)) return(generator)
+    if (any(vapply(as.list(expr)[-1L], identical, logical(1L), quote(...)))) return(uncertain)
+    args <- member_s7_arguments(expr, c("which", "name", "value", "overwrite"))
+    if (is.null(args) || !"value" %in% names(args)) return(generator)
+    if (!isFALSE(generator$r6_class_locked) || !is.character(args$name) ||
+            !is.character(args$which)) return(uncertain)
+    name <- args$name
+    section <- args$which
+    if (length(name) != 1L || is.na(name) || !nzchar(name) || length(section) != 1L ||
+            !section %in% c("public", "private", "active")) return(generator)
+    instance <- generator$fields$new$result_shape
+    own <- name %in% c(names(instance$r6_declared), instance$r6_declared_private)
+    if (own && (is.null(args$overwrite) || isFALSE(args$overwrite))) return(generator)
+    if (own && !isTRUE(args$overwrite)) return(uncertain)
+    if (section == "public" && name == "initialize") return(uncertain)
+    value <- member_infer(args$value, index, bindings, budget = budget)
+    callable <- !is.null(value$function_expr)
+    if (!callable && !isTRUE(value$known_literal)) return(uncertain)
+    target <- if (section == "private") instance$r6_private else instance
+    kind <- if (section == "active") "active" else if (callable) "method" else "data"
+    if (section == "active" && !callable) return(generator)
+    # Even overwrite=TRUE cannot replace a field in another storage group.
+    if (own && ((section == "private") != (name %in% instance$r6_declared_private) ||
+                !identical(unname(target$r6_bindings[name]), kind))) return(generator)
+    if (section == "active") {
+        returns <- roxygen_inference_hints(value$function_expr)$returns
+        value <- member_r6_field_default(member_value(reason = "active_property"), member_class_hint(returns, index, bindings))
+    } else if (callable) {
+        parent <- if (!own) target$fields[[name]]
+        value <- member_r6_document_method(value, name, generator$r6_class_params, NULL, parent, index, bindings)
+    }
+    value <- member_r6_declared_field(value, instance$r6_class, section, instance$r6_level)
+    if (identical(budget$origin_name, name)) value$origin <- attr(expr, "member_origin", exact = TRUE)
+    if (section == "private") {
+        instance$r6_private$fields[name] <- list(value)
+        instance$r6_private$r6_bindings[name] <- kind
+        instance$r6_declared_private <- union(instance$r6_declared_private, name)
+    } else {
+        instance$fields[name] <- list(value)
+        instance$r6_bindings[name] <- kind
+        instance$r6_declared[name] <- callable
+    }
+    generator$fields$new$result_shape <- instance
+    generator
+}
+
+member_r6_declared_field <- function(value, class, section, level) {
+    value$r6_owner <- class
+    value$r6_member_kind <- if (section == "active") "active binding" else paste(section,
+        if (!is.null(value$function_expr) || "function" %in% value$type) "method" else "field")
+    if (!is.null(value$function_expr)) {
+        value$r6_owner_level <- level
+        value$receiver_name <- "self"
+        value$closure$self <- NULL
+        if (section == "public") value$closure$private <- NULL
+        value$closure$super <- NULL
+        if ("super" %in% member_syntax_names(value$function_expr)) value$r6_uses_super <- TRUE
+    }
+    value
 }
 
 member_r6_is_method <- function(value) {
     !is.null(value$function_expr) || identical(value$reason, "active_property")
+}
+
+member_r6_clone_result <- function(instance, deep) {
+    instance$r6_identity <- NULL
+    if (isTRUE(deep$known_literal)) {
+        value <- deep$literal
+        if (length(value) != 1L || !is.atomic(value) || is.na(as.logical(value))) return(member_value(type = ".never"))
+        if (!as.logical(value)) return(instance)
+    }
+    # The default copier returns every non-environment field unchanged. A
+    # custom deep_clone can replace methods too, including on a nested object.
+    unchanged <- function(field) {
+        !is.null(field$function_expr) || identical(field$reason, "active_property") ||
+            (length(field$type) > 0L && all(field$type %in% c("NULL", "logical", "integer", "double",
+                        "complex", "character", "raw", "list", "pairlist", "function")))
+    }
+    fields <- instance$fields
+    if (is.null(instance$r6_private$fields$deep_clone) &&
+            all(vapply(c(fields, instance$r6_private$fields), unchanged, logical(1L)))) return(instance)
+    active <- names(instance$r6_bindings)[instance$r6_bindings == "active"]
+    fields[setdiff(names(fields), active)] <- list(member_value(reason = "deep_clone"))
+    cloned <- member_value(type = "environment", fields = fields, r6_class = instance$r6_class, r6_role = "instance")
+    cloned$r6_locked <- instance$r6_locked
+    cloned$r6_bindings <- instance$r6_bindings
+    cloned
 }
 
 member_r6_private_value <- function(fields, class, locked, bindings) {
@@ -497,7 +714,7 @@ member_r6_equiv_skip <- c(
 )
 
 member_r6_internal_env_keys <- c(
-    ".__member_position__", ".__member_properties__",
+    ".__member_position__", ".__member_import_at__", ".__member_properties__",
     ".__s4_classes__", ".__s7_package__", ".__s7_constructing__"
 )
 
@@ -740,12 +957,15 @@ member_r6_writable <- function(object, name) {
 # TODO: Propagate changed fields across aliases and private/super r6_self links
 # during cursor recovery. The initializer's r6_identity tracking does not apply
 # here, so those independent snapshots can still expose earlier field values.
-member_r6_local_write <- function(node, name, value, index, budget) {
-    is_reference <- function(value) {
-        identical(value$type, "environment") && !is.null(value$r6_class) &&
-            any(value$r6_role %in% c("instance", "private", "super"))
-    }
-    if (is.null(value$binding_expr) && !is_reference(value)) return(NULL)
+member_r6_reference <- function(value) {
+    identical(value$type, "environment") && !is.null(value$r6_class) &&
+        any(value$r6_role %in% c("instance", "private", "super"))
+}
+
+member_r6_local_write <- function(node, name, value, index, budget, defer = FALSE) {
+    earlier <- value$binding_r6_write
+    if (is.null(value$binding_expr) && is.null(earlier) && is.null(value$binding_direct_write) &&
+            !member_r6_reference(value)) return(NULL)
     rebound <- FALSE
     fields <- character()
     dynamic <- FALSE
@@ -772,8 +992,18 @@ member_r6_local_write <- function(node, name, value, index, budget) {
         NULL
     }, descend_functions = FALSE)
     if (rebound || (!dynamic && !length(fields))) return(NULL)
-    value <- member_completion_value(value, index, budget)
-    if (!is_reference(value)) return(NULL)
+    if (defer && (!is.null(value$binding_expr) || !is.null(value$binding_direct_write) || !is.null(earlier))) {
+        # This name has no alias to update. Keep its pre-write binding and
+        # apply exactly the same damage if a later expression reads it.
+        change <- list(before = if (is.null(earlier)) value else earlier$before,
+            fields = union(earlier$fields, fields), dynamic = dynamic || isTRUE(earlier$dynamic))
+        return(list(binding_r6_write = change, write_depth = value$write_depth, binding_cache = new.env(parent = emptyenv())))
+    }
+    member_r6_written_value(member_completion_value(value, index, budget), fields, dynamic)
+}
+
+member_r6_written_value <- function(value, fields, dynamic) {
+    if (!member_r6_reference(value)) return(NULL)
     if (dynamic) fields <- names(value$fields)
     for (field in fields) {
         if (!member_r6_writable(value, field)) next
@@ -809,7 +1039,7 @@ member_r6_construct <- function(callee, actuals, index, budget, depth, trail) {
     budget$r6_identity <- if (is.null(budget$r6_identity)) 1L else budget$r6_identity + 1L
     instance$r6_identity <- budget$r6_identity
     fn[[3L]] <- as.call(list(as.name("{"), fn[[3L]]))
-    env <- index$package_roots
+    env <- member_record_values(index$package_roots)
     for (name in names(initialize$closure)) env[name] <- initialize$closure[name]
     # The initializer does not pass through member_access(). It sees the
     # `super` of its declaring class and the instance's private table; neither
@@ -829,7 +1059,11 @@ member_r6_construct <- function(callee, actuals, index, budget, depth, trail) {
     result <- member_infer(call, index, env, budget = budget, depth = depth + 1L, trail = trail)
     if (identical(result$type, "environment") && !is.null(result$fields)) {
         for (name in names(result$fields)) {
-            if (!is.na(name) && nzchar(name)) instance$fields[name] <- result$fields[name]
+            if (is.na(name) || !nzchar(name)) next
+            value <- result$fields[[name]]
+            hint <- instance$fields[[name]]$r6_field_hint
+            if (!is.null(hint) && is.null(value$r6_field_hint)) value <- member_r6_field_default(value, hint)
+            instance$fields[name] <- list(value)
         }
     }
     instance$r6_identity <- NULL
@@ -839,17 +1073,21 @@ member_r6_construct <- function(callee, actuals, index, budget, depth, trail) {
 member_r6_context <- function(expr, index, bindings, budget) {
     args <- as.list(expr)[-1L]
     instance <- member_r6_shape(expr, index, bindings, budget)$fields$new$result_shape
+    member_r6_instance_scope(instance, !is.null(args$inherit) && !identical(args$inherit, quote(NULL)))
+}
+
+member_r6_instance_scope <- function(instance, has_parent) {
     super <- member_r6_super(instance$r6_layers, instance$r6_level)
     super$r6_self <- instance
     private <- member_r6_private_layers(instance$r6_private, member_r6_all_layers(instance))
     private$r6_self <- instance
     scope <- list(self = instance)
     if (length(private$fields)) scope$private <- private
-    if (!is.null(args$inherit) && !identical(args$inherit, quote(NULL))) scope$super <- super
+    if (has_parent) scope$super <- super
     if (any(instance$r6_bindings == "active")) {
         scope$.__active__ <- member_value(type = "list", r6_class = instance$r6_class, r6_role = "active")
     }
-    if (isFALSE(args$portable)) {
+    if (isTRUE(instance$r6_nonportable)) {
         # Non-portable methods enclose the public environment, whose parent
         # contains private bindings. Public bindings win on lookup. A bare
         # method name does not pass through member_access(): it gets the
@@ -857,10 +1095,7 @@ member_r6_context <- function(expr, index, bindings, budget) {
         bare <- function(fields) lapply(fields, member_r6_bind, instance)
         scope <- utils::modifyList(bare(private$fields), utils::modifyList(bare(instance$fields), scope))
         scope$.__enclos_env__ <- member_value(type = "environment", r6_class = instance$r6_class, r6_role = "enclosure")
-        if (isTRUE(instance$r6_cloneable)) {
-            scope$clone <- member_value(function_expr = quote(function(deep = FALSE) NULL),
-                r6_class = instance$r6_class, r6_role = "clone")
-        }
+        if (!is.null(instance$fields$clone)) scope$clone <- member_stored_field(instance, instance$fields$clone)
     }
     scope
 }
@@ -914,9 +1149,9 @@ member_r6_runtime_shape <- function(generator, index, trail = list()) {
             classname = get_plain("classname"), public = convert(c(public_fields, public)),
             private = convert(c(private_fields, private_methods)),
             active = convert(active), inherit = if (is.null(inherited)) NULL else as.name(".__r6_parent__"),
-            lock_objects = get_plain("lock_objects"), cloneable = get_plain("cloneable")
+            lock_objects = get_plain("lock_objects"), cloneable = get_plain("cloneable"), class = get_plain("class")
         ))
-    shape <- member_r6_shape(expr, index, bindings, NULL)
+    shape <- member_r6_shape(expr, index, bindings, NULL, runtime = TRUE)
     shape$fields$new$r6_package <- index$package
     shape
 }

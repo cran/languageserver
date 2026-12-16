@@ -9,26 +9,38 @@
 An implementation of the Language Server Protocol for R. The Language Server protocol is used by an editor client to integrate features like auto completion. See \url{https://microsoft.github.io/language-server-protocol/} for details.
 }
 \details{
-An implementation of the Language Server Protocol for R
+To try the editor features, open the installed walkthrough with
+\code{vignette("quick-start", package = "languageserver")}.
+Use \code{\link[=run]{run()}} for an editor that launches an R process, or \code{\link[=run_embedded]{run_embedded()}}
+for an editor host that exchanges messages in a dedicated R runtime.
+Use the help topics on
+\link[=languageserver-settings]{server settings},
+\link[=languageserver-backends]{diagnostics and formatting backends}, and
+\link[=languageserver-capabilities]{editor features} to configure your editor.
 }
 \seealso{
 Useful links:
 \itemize{
+  \item \url{https://reditorsupport.github.io/languageserver/}
   \item \url{https://github.com/REditorSupport/languageserver/}
 }
 
 }
 \author{
-\strong{Maintainer}: Randy Lai \email{randy.cs.lai@gmail.com}
+\strong{Maintainer}: Randy Lai \email{randy.cs.lai@gmail.com} [copyright holder]
 
 Authors:
 \itemize{
-  \item Randy Lai \email{randy.cs.lai@gmail.com}
+  \item Randy Lai \email{randy.cs.lai@gmail.com} [copyright holder]
 }
 
 Other contributors:
 \itemize{
   \item Kun Ren \email{mail@renkun.me} [contributor]
+  \item Max Brunsfeld (vendored tree-sitter runtime and headers) [copyright holder]
+  \item tree-sitter-r authors (vendored tree-sitter-r grammar) [copyright holder]
+  \item Unicode, Inc. (vendored tree-sitter Unicode headers) [copyright holder]
+  \item International Business Machines Corporation (vendored ICU Unicode headers in tree-sitter) [copyright holder]
 }
 
 }

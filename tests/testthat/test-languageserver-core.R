@@ -1,3 +1,5 @@
+skip_on_cran()
+
 BareLanguageServer <- R6::R6Class(
     "BareLanguageServer",
     inherit = LanguageServer,
@@ -398,7 +400,7 @@ test_that("LanguageServer stops managers after an event loop error", {
 test_that("LanguageServer drains queued input before background callbacks", {
     events <- character()
     messages <- collections::queue()
-    for (message in c("edit", "completion", "shutdown")) messages$push(message)
+    for (message in c("edit", "completion", "exit")) messages$push(message)
     server_class <- R6::R6Class(
         inherit = BareLanguageServer,
         public = list(
@@ -407,7 +409,7 @@ test_that("LanguageServer drains queued input before background callbacks", {
             },
             handle_raw = function(data) {
                 events <<- c(events, data)
-                if (data == "shutdown") self$exit_flag <- TRUE
+                if (data == "exit") self$exit_flag <- TRUE
             },
             process_events = function() events <<- c(events, "background")
         )
@@ -415,7 +417,7 @@ test_that("LanguageServer drains queued input before background callbacks", {
     server <- server_class$new()
     withr::defer(server$close_connections())
     server$run()
-    expect_identical(events, c("edit", "completion", "shutdown"))
+    expect_identical(events, c("edit", "completion", "exit"))
 
     # A busy client cannot starve workers indefinitely.
     server$exit_flag <- FALSE
@@ -464,6 +466,16 @@ test_that("Pending providers rotate between documents and methods within a dispa
     expect_identical(server$process_pending_replies(), 0L)
     expect_false(99L %in% seen)
     expect_equal(server$pending_replies$get(uris[[1L]])$first$size(), 1L)
+})
+
+test_that("the test server startup expression preserves library and log paths on one line", {
+    paths <- file.path("C:/R libraries", paste0("package-", seq_len(12L)), "O'Brien\\library")
+    log_path <- file.path(withr::local_tempdir(), "O'Brien server.log")
+    script <- language_client_script(paths, log_path)
+    expect_false(grepl("\n", script, fixed = TRUE))
+    exprs <- parse(text = script, keep.source = FALSE)
+    expect_identical(eval(exprs[[1L]][[2L]], baseenv()), c(paths, .libPaths()))
+    expect_identical(exprs[[3L]]$debug, normalizePath(log_path, "/", mustWork = FALSE))
 })
 
 test_that("run configures boolean and file debug modes", {

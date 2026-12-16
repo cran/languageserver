@@ -1,3 +1,255 @@
+# languageserver 0.3.23
+
+- Signature help recognizes backticked function names, including calls such as
+  ``base::`%in%`(1, 1:10)``.
+
+- Package name completions insert `::` in R expressions and open suggestions
+  for the package's exports in VS Code. Package arguments such as
+  `library(package = ...)` complete to the plain name (#523).
+
+- Add an experimental syntax query API for package authors. A portable rule
+  can locate calls, identifiers and source ranges using either parser. See
+  `?syntax_query_compile` for a column-selector example.
+
+- Completion now tells the editor which text to replace. In R Markdown, accepting
+  a name with a dot such as `is.na` no longer repeats the part before the dot
+  (REditorSupport/vscode-R#821). Names following an infix operator such as
+  `%>%` can still complete when an older native lexer is loaded (#951).
+
+- Document highlights now wait for the current editor text after opening or
+  editing a file. Clicking a lexical name can highlight its occurrences while
+  package indexing continues.
+
+- CodeLens call counts yield to edits, hover, and other editor requests while
+  searching a prepared workspace. Cancelling a lens drops its remaining work.
+
+- During package startup, semantic tokens, name completion, hover and signature
+  help can answer from the open buffer and available package information.
+  A closed declaration is loaded on demand. Background file parses leave
+  capacity for edits, including when an unrelated package lookup is running.
+
+- Go to Definition can follow an edited arithmetic read to an unshadowed
+  parameter or an unambiguous scalar binding in the same document while its
+  semantic analysis is pending.
+
+- Fix startup and workspace indexing when the R library or workspace path
+  contains non-ASCII characters (#943).
+
+- On Windows, reopening a workspace picks up in-place source edits that
+  preserve file size and modification time. Unchanged files can reuse their
+  workspace index entries (#960).
+
+- Return folding ranges and ordinary document symbols from current plain R
+  source during edits and startup. In large files, edits to an isolated
+  arithmetic expression can reuse previously requested folds and outlines.
+
+- Speed up package workspace indexing by prioritizing source files over
+  background metadata jobs, sharing equivalent S3 lookups and storing smaller
+  disk summaries. The server renders documentation for closed-file functions
+  on first use. Existing workspace index caches rebuild once after updating.
+
+- Show the number of remaining R package metadata jobs in the editor, including
+  after workspace files have finished indexing.
+
+- Reopening a package with editor tabs can now show parameter-name hints
+  for ordinary calls without loading every package source. Restoring cached
+  member information also spends less time validating S3 methods.
+
+- On a warm reopen, the index worker can checkpoint just the changed files
+  and open-buffer removals. Fresh member workers reuse validated package
+  installation information across requests. The metadata cache retains up to
+  2,048 records within its 256 MiB disk budget so that a full-package read
+  can reuse more S3 and member records across import contexts.
+
+- Automatic code actions, document links, call counts and parameter hints
+  use the package catalog to find the sources they need. An ambiguous
+  display request loads additional files in cancellable batches and keeps
+  automatic indexing in catalog mode. The server can return parameter
+  hints and quick fixes when an unrelated package file cannot be parsed.
+
+- Reuse recently completed package metadata for up to ten minutes when opening
+  R files with the same imports. Compact cache entries keep more import
+  combinations in memory. Qualifying a package that was successfully attached,
+  such as calling `R6::R6Class()` after `library(R6)`, can reuse its result.
+  Overlapping workers now preserve the latest package metadata after a save,
+  including when a fresh result is usable only for the waiting documents.
+
+- Use incremental tree-sitter syntax trees for completion in open R documents
+  and executable R Markdown and Quarto cells. Typing a qualified name such as
+  `stats::med` can use the available package information immediately. Simple
+  accessor edits can also return a current outline and folding ranges while
+  background analysis runs. Large files and slow syntax queries fall back to
+  the normal analysis path to keep the editor responsive.
+
+- Preserve the scope of surrounding functions during recovery from an isolated
+  unfinished accessor. A top-level `box$` following a long function now
+  offers fields of the global `box` even if the function defines its own.
+
+- Offer member completion for package objects when `library()` or `require()`
+  is called inside `suppressPackageStartupMessages()`, `try()`, `tryCatch()`,
+  or another supported base R wrapper, including on the first completion request.
+
+- Add `run_embedded()` to serve open R documents over JSON-RPC messages
+  in a dedicated webR worker or another R host without subprocesses.
+  Notebook cells resolve symbols in their owning workspace folder, generated
+  package definitions open read-only, and R Markdown and Quarto diagnostics
+  identify errors in individual R chunks. Hosts can supply the execution
+  session's package search order, including attached packages whose metadata
+  the server cannot inspect.
+
+- Fix a native symbol collision that broke `collections` stack operations
+  when languageserver was loaded first in webR (#902).
+
+- Member providers and S3 dispatch now read types from roxygen `@param` and
+  `@return` descriptions. In this example, `box$` inside the function and
+  `copy_box(Box$new())$` at the call site both offer `value`. A function that
+  sometimes returns `NULL` can use `` @return (`Box | NULL`) ``.
+  A description can also begin with an Rd marker such as `[\code{Box}]`.
+  A hint after grouped parameter names applies to each argument. Enable
+  `r.lsp.roxygen_advisory_type_hints` (off by default) to use verified
+  Markdown class links such as `` [`Box`] `` and class descriptions for member completion.
+  S3 dispatch and Rename require explicit type markers. Set
+  `r.lsp.roxygen_type_hints` to `false` to disable documentation-derived inference.
+  Renaming a generator updates its references in type annotations.
+  A function can inherit argument hints from a local source topic with
+  `@inheritParams donor`, `@inherit donor params`, or `@inherit donor`.
+  Local `@param` descriptions take precedence. Renaming a donor function
+  also updates verified references to its default topic name in these tags. R6 `@field`, S4 `@slot` and S7 `@prop`
+  support the same syntax. In the example below, completion inside
+  `stored_value()` follows the `ANY` slot and offers the box's `value` field.
+
+  ```r
+  Box <- R6::R6Class("Box", public = list(value = 1L))
+
+  #' @slot contents (`Box`) The stored box.
+  Crate <- methods::setClass("Crate", slots = c(contents = "ANY"))
+  #' @param crate (`Crate`) A crate to inspect.
+  stored_value <- function(crate) crate@contents$value
+  stored_value(Crate(contents = Box$new()))  # 1L
+
+  #' @param box (`Box`) A box to copy.
+  #' @return [\code{Box}] A copy of the box.
+  copy_box <- function(box) box$clone()
+
+  copy_box(Box$new())$value  # 1L
+  ```
+
+- Rename and Find References distinguish lexical variables from column names
+  in data.table queries and common dplyr and base R data masks. An explicit
+  `.env$name` selects the enclosing binding. Rename declines edits when a
+  bare name could also come from the caller. Go to Definition can locate a
+  column declared by a known table constructor.
+
+- Go to Definition can find top-level names in closed project helpers.
+  Map test or script globs to helper filenames with `r.lsp.project_helpers`
+  (#253, #386, #508).
+
+- Speed up S3 metadata lookup on R versions before 4.6 so signature help can
+  show method-specific arguments sooner after startup.
+
+- Release temporary R documents outside the workspace when the editor closes
+  them. This prevents memory use and indexing time from growing as Quarto
+  opens successive virtual documents (#888).
+
+- Use completion, hover, signature help, Go to Definition, Find References,
+  document highlights, and Rename inside `{…}` in quoted or raw strings passed to
+  `glue()`, `glue_data()`, `str_glue()`, and `str_glue_data()`. Typing the
+  opening `{` can trigger completion. Navigation recognizes named glue
+  arguments and statically known data columns (#633, #882).
+
+- Highlight interpolated R with semantic tokens in R files and executable
+  R Markdown and Quarto cells. Set `r.lsp.glue_highlighting` to `false` to
+  turn this off, or register a wrapper and its template argument with
+  `r.lsp.glue_highlight_functions` to highlight it (#777, #886).
+
+- Index chained assignment aliases and quoted operator names in package
+  sources. Local navigation now finds parameters of functions assigned with
+  `=`, and workspace symbol search handles open files without definitions.
+
+- Follow R6 clones and S7 validator properties in editor requests. Go to
+  Definition can open a generated body for installed methods such as
+  `pl$scan_csv()` when the package has no source location.
+
+- Follow declarations and reassignments across standalone `{ ... }` blocks
+  in workspace symbols, references, rename, member completion and S3 dispatch.
+  Extract Function and Inline Variable also recognize statements grouped this way.
+
+- Recognize S7 1.0 class and generic declarations made with `:=` in scripts
+  and package sources. Completion and hover follow stored property updates,
+  S4 subclasses and typed method arguments.
+
+- S7 argument completion, signature help and inlay hints account for the
+  `name` supplied by `:=`. Calls to a source generic can offer the selected
+  method's arguments when its dispatch classes are known. Property completion
+  and navigation also recognize quoted property names, replacement assignments
+  and names forwarded by `deprecated_property()`.
+
+- Speed up parsing and document refactorings in large R files, Fix All with
+  many diagnostics, and edits to Quarto or R Markdown documents. Member
+  completion in long functions and S3 dispatch across many files also take
+  less time.
+
+- Find References on a top-level package function parameter can return its
+  declaration, body uses, and named callers while other package files are
+  still being indexed.
+
+- Find References, Rename, highlights, call hierarchy and call-count lenses
+  distinguish source members by their declarations. Named argument references
+  include matching calls to source functions and methods.
+- Show parameter hints for resolved member calls. Argument completion, hover
+  and signature help recognize extracted functions, quoted member names and
+  source reference classes. Class outlines, workspace symbols and semantic
+  tokens include declared methods and properties.
+- Go to Implementation opens the selected S3 method when static dispatch
+  identifies it. Go to Type Definition opens the source class of a receiver
+  with a uniquely identified declaration.
+- Verify cold package implementations in cancellable background workers.
+  Generated file targets distinguish packages with same-named methods.
+- Preserve list updates and saved reads when offering Extract Function and
+  Inline Variable. Debugger inline values look up the receiver of a field
+  access, and documented method parameters support linked editing.
+- Complete file paths in quoted `source()` and `sys.source()` arguments,
+  recognize static source paths in document links, fold multiline double
+  brackets, and provide selection ranges for mixed R and prose selections.
+
+- Make `stringi` optional for a smaller source installation. Install it for
+  ICU-based Unicode matching and detection of legacy text encodings (#574).
+
+- Go to Definition on an S4 generic shows its source declaration and visible
+  method registrations. This also works for replacement calls, operators and
+  literal generic names in calls such as `selectMethod()` (#628).
+
+- Keep highlighting, navigation, completions, outlines, folding, and hints
+  available in recoverable R code while typing incomplete expressions such as
+  `pkg::`. R Markdown and Quarto recover each R cell independently. Rename and
+  refactorings use recovered scopes when their edits can be determined (#869).
+
+- Show nested named functions under their enclosing functions in the document
+  outline. For repeated local assignments to the same name, the outline uses
+  the last assignment in source order and shows it if it defines a function
+  (#559).
+
+- Track functions added to lists and environments with `$` or literal `[[` assignment. Member
+  completion, argument suggestions, hover and signature help use the visible
+  declaration. Go to Definition opens its source when available (#524).
+
+- Keep the server connection open after responding to `shutdown` until the
+  client sends `exit`, preventing broken-pipe errors when clients stop the
+  server. Stop background workers and reject further requests while waiting
+  for `exit` (#862).
+
+- Make `roxygen2` optional, using plain source-comment text for documentation
+  when it is unavailable. Function signatures and installed-package help remain
+  available without the package-documentation dependency chain (#125).
+
+- Metadata worker time limits can be raised on slow or heavily loaded machines
+  by setting the `R_LANGSVR_TIMEOUT_SCALE` environment variable to a multiplier
+  greater than one. The defaults are unchanged.
+
+- The README and website now organize editor features by provider. The guides
+  show how completion, hover, navigation, and other providers use the same
+  member declarations and expressions inside glue strings.
+
 # languageserver 0.3.22
 
 - Speed up server startup by caching the startup S3 and member metadata bundles

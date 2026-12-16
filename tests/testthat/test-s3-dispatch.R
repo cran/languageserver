@@ -1,3 +1,5 @@
+skip_on_cran()
+
 s3_fixture_catalogs <- local({
     cached <- list()
     function(packages) {
@@ -7,6 +9,17 @@ s3_fixture_catalogs <- local({
         cached[packages]
     }
 })
+
+s3_test_workspace <- function(root = NULL) {
+    # Source-provider tests keep the real workspace and index, but do not
+    # depend on a startup subprocess finishing within its time limit.
+    catalogs <- s3_fixture_catalogs(startup_packages)
+    testthat::with_mocked_bindings(Workspace$new(root),
+        workspace_startup_packages = function() startup_packages,
+        workspace_startup_members = function() list(),
+        workspace_startup_s3 = function() catalogs,
+        .package = "languageserver")
+}
 
 s3_fixture <- function(lines, packages = startup_packages) {
     fixture <- provider_fixture(lines)
@@ -22,6 +35,94 @@ s3_fixture <- function(lines, packages = startup_packages) {
 s3_result <- function(fixture, row = fixture$document$nline - 1L, col = nchar(fixture$document$line0(row)) - 1L) {
     resolve_s3_call(fixture$uri, fixture$workspace, fixture$document, list(row = row, col = col))
 }
+
+test_that("S3 calls in arguments of compound callees retain their dispatched method", {
+    for (callee in c("box$render", "pkg::render", "(factory())")) {
+        line <- paste0(callee, "(NULL, draw(1L, TRUE))")
+        f <- s3_fixture(c("draw <- function(x, ...) UseMethod('draw')",
+                "draw.integer <- function(x, option) x", line), packages = character())
+        col <- regexpr("TRUE", line, fixed = TRUE)[[1L]]
+        expect_identical(s3_result(f, 2L, col)$method$name, "draw.integer")
+        hints <- inlay_hint_reply(1L, f$uri, f$workspace, f$document,
+            range(position(2L, 0L), position(2L, nchar(line))))$result
+        expect_true("option =" %in% vapply(hints, `[[`, "", "label"))
+    }
+})
+
+test_that("S3 dispatch shares local generics and methods across standalone groups", {
+    code <- c("run <- function() {", "{ draw <- function(x, ...) { { UseMethod('draw') } }",
+        "  { draw.integer <- function(x, size = 3L, ...) x }", "}",
+        "{", sprintf("  unused.%d <- 1L", seq_len(300L)), "}",
+        "{ obj <- 1L", "  { draw(obj, ) }", "}", "}")
+    f <- s3_fixture(code)
+    row <- match("  { draw(obj, ) }", code) - 1L
+    call <- s3_result(f, row, 14L)
+    expect_identical(call$method$name, "draw.integer")
+    expect_identical(call$signature, "draw(x, size = 3L, ...)")
+})
+
+test_that("S3 scopes skip unrelated dotted locals and retain a local method mask", {
+    body <- as.call(c(list(as.name("{")), as.list(parse(text = c(
+        sprintf("unrelated.%d <- 0L", seq_len(300L)),
+        "{ draw.integer <- 0L }", "draw(1L)"
+    ), keep.source = FALSE))))
+    source <- member_source_index(body, NULL)
+    sequence <- member_cursor_sequence(body, length(body), 1L, source,
+        narrow = TRUE, name = "draw", call_reads = TRUE)
+    expect_identical(sequence$selected, c(301L, 302L))
+    code <- c("draw <- function(x, ...) UseMethod('draw')", "draw.integer <- function(x, ...) x",
+        "run <- function() {", "{ draw.integer <- 0L }", "draw(1L, )", "}")
+    f <- s3_fixture(code)
+    expect_null(s3_result(f, 4L, 9L))
+})
+
+test_that("S3 signatures retain recovered calls in their own literate R cell", {
+    prefix <- c("```{r}", "render <- function(x, ...) UseMethod('render')",
+        "render.widget <- function(x, columns = NULL, ...) NULL")
+    code <- c(prefix, "obj <- structure(1, class = 'widget')", "pkg::", "render(", "  obj, )", "```")
+    nested <- c(prefix, "f <- function() {", "  obj <- structure(1, class = 'widget')",
+        "  pkg::", "  render(", "  obj, )", "}", "```")
+    split <- c(prefix, "obj <- structure(1, class = 'widget')", "render(", "```", "```{r}", "obj)", "```")
+    for (ext in c("Rmd", "qmd")) {
+        uri <- paste0("file:///scope.", ext)
+        workspace <- s3_test_workspace()
+        for (lines in list(code, nested, split)) {
+            document <- Document$new(uri, version = 1L, content = lines)
+            workspace$documents$set(uri, document)
+            parsed <- parse_document(uri, lines, is_rmarkdown = TRUE)
+            parsed$version <- document$version
+            workspace$update_parse_data(uri, parsed)
+            cross_cell <- identical(lines, split)
+            row <- match(if (cross_cell) "render(" else "  obj, )", lines) - 1L
+            point <- list(row = row, col = nchar(document$line0(row)) - as.integer(!cross_cell))
+            signature <- signature_reply(1L, uri, workspace, document, point)$result$signatures
+            expect_identical(signature[[1L]]$label,
+                if (cross_cell) "render(x, ...)" else "render(x, columns = NULL, ...)")
+        }
+    }
+})
+
+test_that("S3 dispatch reads the original class literal while recovering a call", {
+    methods <- c("pick <- function(x, ...) UseMethod('pick')",
+        "`pick.a b` <- function(x, space, ...) NULL", "`pick.a\tb` <- function(x, tab, ...) NULL")
+    for (literate in c(FALSE, TRUE)) {
+        uri <- if (literate) "file:///tabs.qmd" else "file:///tabs.R"
+        workspace <- s3_test_workspace()
+        for (gap in c("", "pkg::")) {
+            lines <- c(methods, gap, "pick(", "  structure(1, class = 'a\tb'), )")
+            if (literate) lines <- c("```{r}", lines, "```")
+            document <- Document$new(uri, version = 1L, content = lines)
+            workspace$documents$set(uri, document)
+            parsed <- parse_document(uri, lines, is_rmarkdown = literate)
+            parsed$version <- document$version
+            workspace$update_parse_data(uri, parsed)
+            row <- grep("structure", lines, fixed = TRUE) - 1L
+            point <- list(row = row, col = nchar(document$line0(row)) - 1L)
+            signature <- signature_reply(1L, uri, workspace, document, point)$result$signatures
+            expect_identical(signature[[1L]]$label, "pick(x, tab, ...)")
+        }
+    }
+})
 
 test_that("S3 source methods share completion, signatures and hover", {
     fixture <- s3_fixture(c(
@@ -164,6 +265,27 @@ test_that("S3 dispatch follows native and magrittr pipe input", {
     }
 })
 
+test_that("magrittr's implicit argument belongs only to the outer RHS call", {
+    base <- c("draw <- function(x, ...) UseMethod('draw')",
+        "draw.integer <- function(x, ...) x", "draw.character <- function(x, ...) x")
+    cases <- c(
+        '"s" %>% draw(1L)' = "draw.character",
+        '"s" %>% draw(1L, .)' = "draw.integer",
+        '"s" %>% list(NULL, draw(1L))' = "draw.integer",
+        '"s" %>% base::list(NULL, draw(1L))' = "draw.integer",
+        '"s" %>% box$render(NULL, draw(.))' = "draw.character",
+        '"s" %>% list(draw(1L, .))' = "draw.integer",
+        '"s" %>% { draw(1L) }' = "draw.integer",
+        '"s" %>% { . <- 1L; draw(.) }' = "draw.integer",
+        '"s" %>% list(1L %>% draw(.))' = "draw.integer"
+    )
+    for (line in names(cases)) {
+        start <- regexpr("draw(", line, fixed = TRUE)[[1L]] + 4L
+        f <- s3_fixture(c(base, line), packages = character())
+        expect_identical(s3_result(f, 3L, start)$method$name, unname(cases[[line]]), info = line)
+    }
+})
+
 test_that("S3 factory pipes retain implicit input with nested placeholders", {
     fixture <- s3_fixture(c(
         "g <- function(x, ...) UseMethod('g')",
@@ -295,7 +417,10 @@ test_that("S3 parameter docs and values use the selected method", {
     item <- s3_arguments(s3_result(s3_fixture(c("g <- function(x, ...) UseMethod('g')", "g.numeric <- function(x, mode='short', ...) NULL", "g(1, )"))), "m")[[1L]]
     expect_identical(item$data$type, "s3_parameter")
     hover <- hover_reply(1L, fixture$uri, fixture$workspace, fixture$document, list(row = 3L, col = 7L))$result
-    expect_match(paste(hover$contents, collapse = " "), "Rendering mode", fixed = TRUE)
+    expect_match(paste(hover$contents, collapse = " "), "S3 method `g.numeric`", fixed = TRUE)
+    if (!is.null(roxygen2_namespace())) {
+        expect_match(paste(hover$contents, collapse = " "), "Rendering mode", fixed = TRUE)
+    }
 })
 
 test_that("S3 catalog replacement and document changes invalidate selection", {
@@ -323,17 +448,6 @@ test_that("S3 works independently of member completion and can be disabled", {
     lsp_settings$set("s3_dispatch", FALSE)
     expect_null(s3_result(fixture))
 })
-
-s3_test_workspace <- function(root = NULL) {
-    # Source-provider tests keep the real workspace and index, but do not
-    # depend on a startup subprocess finishing within its time limit.
-    catalogs <- s3_fixture_catalogs(startup_packages)
-    testthat::with_mocked_bindings(Workspace$new(root),
-        workspace_startup_packages = function() startup_packages,
-        workspace_startup_members = function() list(),
-        workspace_startup_s3 = function() catalogs,
-        .package = "languageserver")
-}
 
 s3_workspace_status <- function(workspace) {
     status <- vapply(startup_packages, function(package) {
@@ -401,7 +515,12 @@ test_that("S3 dispatch resolves cross-file source definitions and namespace alia
     result <- resolve_s3_call(uri, workspace, doc, list(row = 0L, col = 5L))
     expect_identical(result$method$name, "numeric_impl", info = s3_workspace_status(workspace))
     expect_match(result$signature, "digits", fixed = TRUE)
-    expect_match(s3_documentation(workspace, result)$arguments$digits, "Digits", fixed = TRUE)
+    documentation <- s3_documentation(workspace, result)
+    if (is.null(roxygen2_namespace())) {
+        expect_identical(documentation, "@param digits Digits to retain.")
+    } else {
+        expect_match(documentation$arguments$digits, "Digits", fixed = TRUE)
+    }
     writeLines("S3method(g, numeric, replacement_impl)", file.path(root, "NAMESPACE"))
     result <- resolve_s3_call(uri, workspace, doc, list(row = 0L, col = 5L))
     expect_identical(result$method$name, "replacement_impl")
@@ -810,4 +929,81 @@ test_that("S3 placeholders and fallback indexes agree across providers", {
         fixture$document$s3_calls$clear()
         expect_identical(s3_result(fixture)$method$name, "g.data.frame", info = call)
     }
+})
+
+test_that("cross-file S3 sources include only complete top-level statements", {
+    path <- file.path(withr::local_tempdir(), "methods.R")
+    good <- c("good <- function(x) UseMethod('good')", "good.real <- function(x) x")
+    cases <- list(c(good, "outer <- function() {", "  bad <- )",
+            "  wrong <- function(x) UseMethod('wrong')", "  wrong.ghost <- function(x) 7"),
+        c("outer <- function(x))", "  hidden <- function(x) 1", good))
+    uri <- path_to_uri(path)
+    for (content in cases) {
+        writeLines(content, path)
+        doc <- Document$new(uri, version = 1L, content = content)
+        doc$parse_data <- parse_document(uri, content)
+        for (source in list(s3_source_view(doc, peer = TRUE),
+                index_shallow_summary(path, content, dirname(path), parse_data = doc$parse_data)$s3,
+                index_shallow_summary(path, content, dirname(path))$s3)) {
+            expect_setequal(names(source$index$functions), c("good", "good.real"))
+            record <- source$index$histories$good.real[[1L]]
+            expect_identical(source$items[[record$item]]$start, c(match(good[[2L]], content) - 1L, 0L))
+        }
+    }
+})
+
+test_that("closed S3 method lookup and invalidation survive a compact cache round-trip", {
+    root <- index_normalize_path(withr::local_tempdir())
+    dir.create(file.path(root, "R"))
+    writeLines(c("Package: cachefixture", "Version: 0.0.1"), file.path(root, "DESCRIPTION"))
+    writeLines("S3method(draw, numeric, draw_number)", file.path(root, "NAMESPACE"))
+    path <- file.path(root, "R", "methods.R")
+    target <- file.path(root, "R", "target.R")
+    cache <- file.path(root, "index.rds")
+    definitions <- c("#' @param x Object to draw.", "draw <- function(x, ...) UseMethod('draw')",
+        "#' @inherit draw params", "#' @param digits Decimal places.", "draw_number <- function(x, digits = 2, ...) NULL")
+    writeLines(definitions, path)
+    writeLines("draw(1, )", target)
+    lookup <- function(warm) {
+        workspace <- s3_test_workspace(root)
+        workspace$index <- WorkspaceIndex$new(root, cache_path = cache)
+        if (warm) {
+            workspace$index$discover()
+            expect_length(workspace$index$pending, 0L)
+            expect_true(workspace$index$summaries$has(path_to_uri(path)))
+        } else {
+            workspace$index$update_path(path)
+            workspace$index$update_path(target)
+            workspace$index$save_cache()
+        }
+        expect_identical(workspace$index$roxygen_topic_uris("draw"), path_to_uri(path))
+        expect_identical(workspace$index$roxygen_inherit_uris("draw"), path_to_uri(path))
+        uri <- path_to_uri(target)
+        doc <- Document$new(uri, content = "draw(1, )", version = 1L)
+        workspace$documents$set(uri, doc)
+        parsed <- parse_document(uri, doc$content, include_xml = FALSE)
+        parsed$version <- 1L
+        workspace$update_parse_data(uri, parsed)
+        result <- resolve_s3_call(uri, workspace, doc, list(row = 0L, col = 8L))
+        expect_identical(result$method$name, "draw_number")
+        list(signature = result$signature, source = result$method$source)
+    }
+    cold <- lookup(FALSE)
+    expect_match(cold$signature, "digits = 2", fixed = TRUE)
+    expect_identical(cold, lookup(TRUE))
+
+    stale <- WorkspaceIndex$new(root, cache_path = cache)
+    writeLines(sub("digits = 2", "digits = 100", definitions, fixed = TRUE), path)
+    stale$load_cache()
+    expect_false(stale$summaries$has(path_to_uri(path)))
+    refreshed <- lookup(FALSE)
+    expect_match(refreshed$signature, "digits = 100", fixed = TRUE)
+    expect_identical(refreshed, lookup(TRUE))
+
+    previous <- readRDS(cache)
+    previous$version <- 26L
+    saveRDS(previous, cache)
+    old_schema <- WorkspaceIndex$new(root, cache_path = cache)
+    old_schema$load_cache()
+    expect_equal(old_schema$summaries$size(), 0L)
 })

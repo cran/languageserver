@@ -6,7 +6,8 @@ test_that("Call hierarchy works in single file", {
     writeLines(c(
         "foo <- function(x) { x + 1 }",
         "bar <- function(x) { foo(x) + 1 }",
-        "fun <- function(x) { foo(x) + bar(x) + 1 }"
+        "fun <- function(x) { foo(x) + bar(x) + 1 }",
+        "stats::lm(y ~ x)"
     ), single_file)
 
     client %>% did_open(single_file)
@@ -26,6 +27,10 @@ test_that("Call hierarchy works in single file", {
         start = list(line = 0, character = 0),
         end = list(line = 0, character = 28)
     ))
+
+    package_item <- client %>% respond_prepare_call_hierarchy(single_file, c(3, 8))
+    expect_identical(package_item[[1L]]$name, "lm")
+    expect_length(client %>% respond_call_hierarchy_outgoing_calls(package_item[[1L]], retry = FALSE), 0L)
 
     result <- client %>% respond_prepare_call_hierarchy(
         single_file, c(1, 22), retry_when = function(result) length(result) == 0)
@@ -331,4 +336,27 @@ test_that("Call hierarchy falls back to XML for incoming calls", {
     expect_equal(top_level$from$kind, SymbolKind$File)
     expect_equal(top_level$from$detail, "top level")
     expect_equal(top_level$fromRanges[[1L]]$start$line, 2L)
+})
+
+
+test_that("legacy hierarchy replies retain all ranges on query exhaustion", {
+    fixture <- legacy_call_hierarchy_fixture()
+    ask <- function(name, handler) {
+        def <- fixture$definitions[[name]]
+        item <- list(name = name, uri = fixture$uri, range = def$range,
+            data = list(definition = list(uri = fixture$uri, range = def$range)))
+        handler(1L, fixture$workspace, item)$result
+    }
+    read <- function() {
+        list(incoming = ask("target", call_hierarchy_incoming_calls_reply),
+            outgoing = ask("caller", call_hierarchy_outgoing_calls_reply))
+    }
+    expected <- read()
+    expect_length(expected$incoming, 2L)
+    expect_length(expected$outgoing, 1L)
+    state <- local_exhaust_queries(function(text, caller) {
+        identical(caller, call_hierarchy_incoming_calls_reply) || identical(caller, call_hierarchy_outgoing_calls_reply)
+    })
+    expect_identical(read(), expected)
+    expect_gt(state$count, 0L)
 })

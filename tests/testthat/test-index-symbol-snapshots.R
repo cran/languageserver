@@ -1,3 +1,5 @@
+skip_on_cran()
+
 symbol_snapshot_settings <- function() {
     values <- list(index_mode = "auto", index_persistent_cache = FALSE, diagnostics = FALSE)
     old <- stats::setNames(lapply(names(values), lsp_settings$get), names(values))
@@ -71,7 +73,7 @@ symbol_snapshot_drain <- function(server) {
 
 symbol_snapshot_open <- function(server, path) {
     uri <- path_to_uri(path)
-    document <- Document$new(uri, "r", 1L, stringi::stri_read_lines(path))
+    document <- Document$new(uri, "r", 1L, read_text_lines(path))
     document$did_open()
     server$get_workspace(uri)$documents$set(uri, document)
     server$text_sync(uri, document, parse = TRUE)
@@ -160,4 +162,22 @@ test_that("queued workspace symbols use a complete unchanged multi-root snapshot
     expect_length(server$replies, 1L)
     expect_null(server$replies[[1L]]$error)
     expect_setequal(vapply(server$replies[[1L]]$result, `[[`, "", "name"), c("snapshot_symbol_1", "snapshot_symbol_2"))
+})
+
+test_that("workspace symbol search merges unindexed documents and canonical file URIs", {
+    symbol_snapshot_settings()
+    root <- withr::local_tempdir()
+    path <- file.path(root, "alias.R")
+    writeLines("target <- 1", path)
+    workspace <- Workspace$new(root)
+    workspace$index$update_path(path)
+    alias <- sub("/alias.R$", "/%61lias.R", path_to_uri(path))
+    for (uri in c(alias, path_to_uri(file.path(root, "unsaved.R")))) {
+        content <- if (uri == alias) "target <- 1" else "target2 <- 2"
+        doc <- Document$new(uri, version = 1L, content = content)
+        doc$parse_data <- parse_document(uri, content)
+        workspace$documents$set(uri, doc)
+    }
+    result <- workspace$get_definitions_for_query("target")
+    expect_equal(sort(map_chr(result, "name")), c("target", "target2"))
 })

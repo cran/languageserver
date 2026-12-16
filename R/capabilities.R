@@ -19,7 +19,7 @@ TextDocumentSyncOptions <- list(
 CompletionOptions <- list(
     resolveProvider = TRUE,
     completionItem = list(labelDetailsSupport = TRUE),
-    triggerCharacters = list(".", ":", "$", "@")
+    triggerCharacters = list(".", ":", "$", "@", "'", "\"", "{")
 )
 
 SignatureHelpOptions <- list(
@@ -84,8 +84,8 @@ ServerCapabilities <- list(
     hoverProvider = TRUE,
     completionProvider = CompletionOptions,
     signatureHelpProvider = SignatureHelpOptions,
-    # typeDefinitionProvider = FALSE,
-    # implementationProvider = FALSE,
+    typeDefinitionProvider = TRUE,
+    implementationProvider = TRUE,
     definitionProvider = TRUE,
     referencesProvider = TRUE,
     documentHighlightProvider = TRUE,

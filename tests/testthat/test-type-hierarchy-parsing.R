@@ -3,6 +3,17 @@ parse_type_hierarchy_xdoc <- function(code) {
     xml2::read_xml(xmlparsedata::xml_parse_data(parsed))
 }
 
+test_that("a leading dot can belong to a generic or an ordinary private function", {
+    fixture <- provider_fixture(c(".onLoad <- function(lib, pkg) {}",
+            '.draw <- function(x) UseMethod(".draw")', ".draw.widget <- function(x) x"))
+    at <- function(row) {
+        prepare_type_hierarchy_reply(1L, fixture$uri, fixture$workspace, fixture$document,
+            list(row = row, col = 2L))$result
+    }
+    expect_length(at(0L), 0L)
+    expect_identical(at(2L)[[1L]]$name, "widget")
+})
+
 test_that("worker class facts preserve member and inheritance outputs without XML", {
     code <- c('Base <- R6Class("Base", public = list(value = 1))',
         'Alias <- R6::R6Class("Child", inherit = "Base", public = list(run = function(x) { list(nested = x) }), private = list(secret = 2))',
@@ -136,7 +147,7 @@ test_that("R6 hierarchy parsing finds inheritance and real members", {
             'Child <- R6::R6Class("Child", inherit = Base, ',
             'public = list(value = 1, run = function(x) { list(nested = x) }), ',
             'private = list(secret = 2, hide = function() secret), ',
-            'active = list(ignored = function() value), cloneable = TRUE)'
+            "active = list(label = function() value), cloneable = TRUE)"
         ),
         'Sibling <- R6Class("Sibling", inherit = Base, public = list())'
     )
@@ -162,12 +173,12 @@ test_that("R6 hierarchy parsing finds inheritance and real members", {
     )
     expect_setequal(
         map_chr(members, "name"),
-        c("value", "run", "secret", "hide")
+        c("value", "run", "secret", "hide", "label")
     )
     expect_false("nested" %in% map_chr(members, "name"))
     expect_setequal(
         map_chr(members, "detail"),
-        c("public", "private")
+        c("public", "private", "active")
     )
     kinds <- setNames(map_int(members, "kind"), map_chr(members, "name"))
     expect_equal(kinds[["value"]], SymbolKind$Field)
@@ -389,4 +400,71 @@ test_that("Element ranges reject absent or incomplete parse nodes", {
     expect_null(extract_class_members(
         document, xdoc, list(name = "Anything")
     ))
+})
+
+test_that("subtype searches accept mixed indexed and XML snapshots and cache by context", {
+    root <- provider_fixture(c(
+        'R6Kid <- R6Class("R6Kid", inherit = Parent)',
+        'setClass("S4Kid", contains = "Parent")',
+        'setRefClass("RefKid", contains = "Parent")'))
+    peer_uri <- "file:///peer.R"
+    peer_code <- c('setClass("S4Kid", contains = "Parent")',
+        'setClass("Sibling", contains = "Parent")')
+    peer <- Document$new(peer_uri, version = 1L, content = peer_code)
+    parsed <- parse_document(peer_uri, peer_code)
+    parsed$version <- peer$version
+    peer$update_parse_data(parsed)
+    ws <- root$workspace
+    ws$documents$set(peer_uri, peer)
+    ws$type_hierarchy_cache <- collections::dict()
+    ws$document_uris_for_context <- function(uri) {
+        if (uri == peer_uri) peer_uri else c(root$uri, peer_uri)
+    }
+
+    # A snapshot without class facts still supplies its XML to the providers.
+    root$document$parse_data$class_data <- NULL
+    root$document$parse_data$class_declarations <- NULL
+    children <- function(type, context = root$uri) {
+        find_type_subtypes(ws, list(name = "Parent", classType = type, uri = root$uri), context)
+    }
+    expect_identical(map_chr(children("R6"), "name"), "R6Kid")
+    expect_identical(map_chr(children("RefClass"), "name"), "RefKid")
+    both <- children("S4")
+    expect_identical(map_chr(both, "name"), c("S4Kid", "Sibling"))
+    expect_identical(map_chr(both, "uri"), c(root$uri, peer_uri))
+    expect_identical(map_chr(children("S4", peer_uri), "uri"), rep(peer_uri, 2L))
+    expect_identical(children("S4"), both)
+    expect_length(children("S3"), 0L)
+})
+
+test_that("current and XML-only snapshots query class signatures without document XPath", {
+    f <- provider_fixture(c('setMethod("show", signature(x = "Special"), function(x) NULL)',
+        'Alias <- factory(R6::R6Class("Nested"))', 'unrelated'))
+    parsed <- f$document$parse_data
+    legacy <- list(xml_doc = parsed$xml_doc)
+    testthat::local_mocked_bindings(parse_data_xml = function(...) stop("unexpected document XPath"))
+    for (snapshot in list(parsed, legacy)) {
+        ws <- list(get_parse_data = function(...) snapshot)
+        lookup <- function(row, col) detect_type_definition(f$uri, ws, f$document, list(row = row, col = col), "")
+        method <- lookup(0L, 37L)
+        expect_identical(method$name, "Special")
+        expect_identical(method$classType, "S4")
+        expect_identical(lookup(1L, 35L)$name, "Nested")
+        expect_null(lookup(2L, 2L))
+    }
+})
+
+
+test_that("S3 hierarchy recognizes a named UseMethod argument", {
+    fixture <- provider_fixture(c(
+        'local.generic <- function(x) base::UseMethod(generic = "local.generic")',
+        'local.generic.Model <- function(x) x',
+        'unused <- function(x) UseMethod(other, object = "lookalike")',
+        'lookalike.Wrong <- function(x) x'
+    ))
+    lookup <- function(row) detect_type_definition(fixture$uri, fixture$workspace, fixture$document,
+        list(row = row, col = 1L), "")
+    expect_identical(lookup(1L)$name, "Model")
+    expect_identical(lookup(1L)$classType, "S3")
+    expect_null(lookup(3L))
 })

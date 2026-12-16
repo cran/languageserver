@@ -4,18 +4,20 @@ s3_source_index <- function(items) {
     histories <- new.env(hash = TRUE, parent = emptyenv())
     functions <- new.env(hash = TRUE, parent = emptyenv())
     imports <- registrations <- list()
+    aliases <- character()
     for (i in seq_along(items)) {
         item <- items[[i]]
         expr <- item$expr
         names <- character()
         kind <- "effect"
-        if (member_head(expr, "<-") || member_head(expr, "=") || member_head(expr, "->")) {
-            lhs <- if (member_head(expr, "->")) expr[[3L]] else expr[[2L]]
-            rhs <- if (member_head(expr, "->")) expr[[2L]] else expr[[3L]]
+        if (member_head(expr, "<-") || member_head(expr, "=")) {
+            lhs <- expr[[2L]]
+            rhs <- expr[[3L]]
             if (is.symbol(lhs)) {
                 names <- member_name(lhs)
                 kind <- "binding"
                 if (member_head(rhs, "function")) functions[[names]] <- s3_generic_descriptor(rhs)
+                if (is.symbol(rhs) || member_head(rhs, "::") || member_head(rhs, ":::")) aliases <- c(aliases, names)
             } else if (is.call(lhs) && length(lhs) > 1L && is.symbol(lhs[[2L]])) {
                 names <- member_name(lhs[[2L]])
                 kind <- "mutation"
@@ -56,21 +58,48 @@ s3_source_index <- function(items) {
     }
     list(
         histories = as.list(histories, all.names = TRUE), functions = as.list(functions, all.names = TRUE), imports = imports,
-        registrations = registrations
+        registrations = registrations, aliases = unique(aliases)
     )
 }
 
-s3_source_view <- function(document) {
-    data <- document$parse_data$member_data
+s3_has_member_hints <- function(hints, classes) {
+    length(attr(hints, "occurrences", exact = TRUE)$type) > 0L &&
+        (length(attr(hints, "classes", exact = TRUE)) > 0L ||
+            any(vapply(classes, function(x) x$type %in% c("R6", "S7Generic", "S7Method"), logical(1L))))
+}
+
+#' @inheritParams server-objects
+#' @noRd
+s3_source_view <- function(document, peer = FALSE) {
+    parsed <- document$parse_data
+    data <- parsed$member_data
     if (is.null(data)) {
         return(NULL)
     }
-    list(index = data$s3 %s3_or% s3_source_index(data$items), items = data$items,
-        uri = document$uri, content_key = data$content_key)
+    items <- data$items
+    index <- data$s3
+    partial_peer <- peer && (isTRUE(parsed$parse_error) || !is.null(parsed$partial_complete_roots))
+    if (partial_peer) {
+        cached <- parsed$complete_s3_view
+        if (!is.null(cached) && identical(cached$uri, document$uri)) return(cached)
+        ids <- member_complete_item_ids(parsed)
+        if (length(ids) < length(items)) {
+            # Histories, imports and registrations index the filtered items by position.
+            items <- items[ids]
+            index <- s3_source_index(items)
+        }
+    }
+    view <- list(index = index %s3_or% s3_source_index(items), items = items,
+        uri = document$uri, content_key = data$content_key,
+        member_hints = s3_has_member_hints(data$type_hints, parsed$class_data$declarations),
+        hint_inheritance = isTRUE(attr(data$type_hints, "has_inheritance", exact = TRUE)))
+    if (partial_peer && is.environment(parsed)) parsed$complete_s3_view <- view
+    view
 }
 
 s3_source_value <- function(name, context) {
-    for (source in context$sources) {
+    for (i in seq_along(context$sources)) {
+        source <- context$sources[[i]]
         at <- if (identical(source$uri, context$source_uri)) context$at else c(Inf, Inf)
         history <- source$index$histories[[name]]
         position <- member_history_position(history, at)
@@ -84,9 +113,8 @@ s3_source_value <- function(name, context) {
             return(s3_unknown("binding_cycle"))
         }
         item <- source$items[[record$item]]
-        cache_key <- if (!is.null(context$binding_cache) && s3_binding_context_unchanged(context) && !is.null(item$cache_prefix) &&
-                !is.null(context$binding_contexts[[source$uri]])) {
-            paste(source$uri, name, position, item$cache_prefix, context$binding_contexts[[source$uri]], sep = ":")
+        cache_key <- if (is.null(context$hint_wait) && !is.null(context$binding_cache) && !is.null(item$cache_prefix) && s3_binding_context_unchanged(context)) {
+            paste(source$uri, name, position, item$cache_prefix, s3_binding_context_key(context, i), sep = ":")
         }
         cached <- analysis_cache_get(context$binding_cache, cache_key)
         if (cached$hit) {
@@ -108,11 +136,15 @@ s3_source_value <- function(name, context) {
         context$source_uri <- source$uri
         expr <- item$expr
         if (identical(record$kind, "binding")) {
-            rhs <- if (member_head(expr, "->")) expr[[2L]] else expr[[3L]]
-            result <- context$infer(rhs, context$root)
+            result <- context$infer(expr[[3L]], context$root)
             if (!is.null(result$fn)) {
+                implementation <- if (member_head(expr[[3L]], "function")) {
+                    list(uri = source$uri, start = item$start, end = item$end, columns = item$implementation_columns)
+                } else {
+                    result$source$implementation
+                }
                 result$source <- list(
-                    uri = source$uri, line = item$start[[1L]] + 1L,
+                    uri = source$uri, line = item$start[[1L]] + 1L, binding = name, implementation = implementation,
                     comments = item$comments, version = source$version
                 )
             }
@@ -204,12 +236,16 @@ s3_package_object <- function(name, package = NULL, context) {
     s3_unknown("no_object_metadata")
 }
 
+s3_dispatch_path <- function(classes) {
+    if (isTRUE(attr(classes, "incomplete_s3_path", exact = TRUE))) as.character(classes) else c(classes, "default")
+}
+
 s3_lookup_method <- function(generic, classes, scope, context, owner = "source") {
     if (!length(classes) || anyNA(classes) || isTRUE(context$registration_unknown)) {
         return(NULL)
     }
     registrations <- get0(".registrations", scope, inherits = TRUE)
-    for (class in c(classes, "default")) {
+    for (class in s3_dispatch_path(classes)) {
         key <- paste(generic, class, sep = ".")
         value <- s3_get_value(key, scope, context, source_only = TRUE)
         if (!is.null(value)) {
@@ -234,7 +270,7 @@ s3_lookup_method <- function(generic, classes, scope, context, owner = "source")
             return(visible)
         }
         namespace <- context$namespace_records[[paste(owner, key, sep = "::")]] %s3_or% context$namespace_records[[key]]
-        registered <- registrations[[key]] %s3_or% namespace
+        registered <- registrations[[paste(owner, key, sep = "::")]] %s3_or% namespace
         if (!is.null(registered$fn)) {
             if (!is.null(registered$info)) {
                 if (is.null(registered$info$formals)) return(NULL)
@@ -244,6 +280,7 @@ s3_lookup_method <- function(generic, classes, scope, context, owner = "source")
             }
             return(list(
                 name = registered$name %s3_or% key, fn = registered$fn,
+                registration = registered$registration,
                 formals = registered$fn[[2L]], closure = registered$closure, source = registered$source, body_hash = s3_function_identity(registered$fn)
             ))
         }
@@ -274,8 +311,54 @@ s3_lookup_method <- function(generic, classes, scope, context, owner = "source")
     NULL
 }
 
+s3_receiver_method <- function(generic, input, scope, context, owner = "source") {
+    if (!length(input$class_options)) return(s3_lookup_method(generic, input$classes, scope, context, owner))
+    methods <- lapply(input$class_options, function(classes) s3_lookup_method(generic, classes, scope, context, owner))
+    first <- methods[[1L]]
+    if (!is.null(first) && all(vapply(methods[-1L], identical, logical(1L), first))) first
+}
+
+# Class hints can use the package and workspace member metadata as well as
+# the S3 catalogs. Replacing either must invalidate a cached dispatch choice.
+#' @inheritParams workspace-view
+#' @noRd
+s3_member_metadata_key <- function(workspace) {
+    metadata <- workspace$member_metadata
+    if (is.null(metadata)) return(NULL)
+    list(identity = if (is.function(metadata$identity)) metadata$identity() else metadata,
+        revision = if (is.function(metadata$revision)) metadata$revision())
+}
+
+#' @inheritParams server-objects document
+#' @inheritParams workspace-view
+#' @noRd
+s3_context_sources <- function(uri, workspace, document) {
+    sources <- list(s3_source_view(document))
+    others <- if (!is.null(workspace$documents)) workspace_document_uris(workspace, uri) else character()
+    for (other in setdiff(others, uri)) {
+        candidate <- workspace$documents$get(other, NULL)
+        if (!is.null(candidate) && identical(candidate$version, candidate$parse_data$version)) {
+            sources[[length(sources) + 1L]] <- s3_source_view(candidate, peer = TRUE)
+        }
+    }
+    if (!is.null(workspace$index) && isTRUE(workspace$index$enabled)) {
+        package_root <- workspace$index$package_root_for_uri(uri)
+        uris <- if (!is.null(package_root)) workspace$index$package_source_uris(package_root) else workspace$index$source_closure(uri, update = FALSE)
+        for (other in setdiff(uris, c(uri, others))) {
+            summary <- workspace$index$summaries$get(other, NULL)
+            if (!is.null(summary$s3)) sources[[length(sources) + 1L]] <- summary$s3
+        }
+    }
+    Filter(Negate(is.null), sources)
+}
+
+#' @inheritParams server-objects document
+#' @inheritParams workspace-view
+#' @noRd
 s3_context <- function(uri, workspace, document, at) {
     context <- new.env(parent = emptyenv())
+    context$workspace <- workspace
+    context$document <- document
     context$at <- at
     context$source_uri <- uri
     context$root <- new.env(parent = emptyenv())
@@ -288,32 +371,14 @@ s3_context <- function(uri, workspace, document, at) {
     context$metadata <- workspace$s3_metadata
     metadata <- workspace$s3_metadata
     if (!is.null(metadata)) for (package in metadata$keys()) context$catalogs[[package]] <- if (is.function(metadata$catalog)) metadata$catalog(package) else metadata$get(package)
-    context$sources <- list(s3_source_view(document))
-    others <- if (!is.null(workspace$documents)) workspace_document_uris(workspace, uri) else character()
-    for (other in setdiff(others, uri)) {
-        candidate <- workspace$documents$get(other, NULL)
-        if (!is.null(candidate) && identical(candidate$version, candidate$parse_data$version)) {
-            context$sources <- c(context$sources, list(s3_source_view(candidate)))
-        }
-    }
-    if (!is.null(workspace$index) && isTRUE(workspace$index$enabled)) {
-        package_root <- workspace$index$package_root_for_uri(uri)
-        uris <- if (!is.null(package_root)) workspace$index$package_source_uris(package_root) else workspace$index$source_closure(uri, update = FALSE)
-        for (other in setdiff(uris, c(uri, others))) {
-            summary <- workspace$index$summaries$get(other, NULL)
-            if (!is.null(summary$s3)) context$sources <- c(context$sources, list(summary$s3))
-        }
-    }
-    context$sources <- Filter(Negate(is.null), context$sources)
-    context$imports <- workspace$imported_packages %s3_or% character()
-    for (source in context$sources) {
-        for (import in source$index$imports) {
-            item <- source$items[[import$item]]
-            if (!identical(source$uri, uri) || member_before(item$end, at)) {
-                context$imports <- union(context$imports, import$package)
-            }
-        }
-    }
+    context$sources <- s3_context_sources(uri, workspace, document)
+    imports <- lapply(context$sources, function(source) {
+        items <- source$index$imports
+        if (identical(source$uri, uri)) items <- Filter(function(import) member_before(source$items[[import$item]]$end, at), items)
+        unlist(lapply(items, `[[`, "package"), use.names = FALSE)
+    })
+    imports_at <- function(per_source) unique(c(workspace$imported_packages, unlist(per_source, use.names = FALSE), character()))
+    context$imports <- imports_at(imports)
     required <- unique(c(startup_packages, context$imports, document$parse_data$member_data$packages))
     repeat {
         dependencies <- unique(unlist(lapply(context$catalogs[required], `[[`, "dependencies"), use.names = FALSE))
@@ -326,7 +391,14 @@ s3_context <- function(uri, workspace, document, at) {
         is.null(catalog) || !is.null(catalog$error)
     }, logical(1L)))
     analyzer <- s3_analyzer(context, context$root)
-    for (source in context$sources) {
+    for (s in seq_along(context$sources)) {
+        source <- context$sources[[s]]
+        if (!length(source$index$registrations)) next
+        # registerS3method() targets the generic visible at registration. A
+        # later library() can mask it before the call being analyzed.
+        previous_imports <- context$imports
+        import_rows <- vapply(source$index$imports, `[[`, integer(1L), "item")
+        last_prefix <- -1L
         for (i in source$index$registrations) {
             item <- source$items[[i]]
             if (!identical(source$uri, uri) || member_before(item$end, at)) {
@@ -334,12 +406,22 @@ s3_context <- function(uri, workspace, document, at) {
                 old_uri <- context$source_uri
                 context$at <- item$start
                 context$source_uri <- source$uri
+                prefix <- findInterval(i - 1L, import_rows)
+                if (prefix != last_prefix) {
+                    scoped_imports <- imports
+                    scoped_imports[s] <- list(unlist(lapply(source$index$imports[seq_len(prefix)], `[[`, "package"), use.names = FALSE))
+                    context$imports <- imports_at(scoped_imports)
+                    last_prefix <- prefix
+                }
+                context$registration_site <- list(uri = source$uri, at = item$start, call = item$expr)
                 analyzer$infer(item$expr, context$root)
+                context$registration_site <- NULL
                 context$at <- old_at
                 context$source_uri <- old_uri
                 if (isTRUE(get0(".dynamic_registration", context$root))) context$registration_unknown <- TRUE
             }
         }
+        context$imports <- previous_imports
     }
     root <- s3_package_root(workspace, uri)
     namespace <- list(key = "", records = list(), valid = TRUE)
@@ -358,28 +440,43 @@ s3_context <- function(uri, workspace, document, at) {
     context$analyzer <- analyzer
     context$binding_root <- as.list(context$root, all.names = TRUE)
     context$binding_imports <- context$imports
-    context$binding_contexts <- list()
     if (!isTRUE(context$incomplete) && !isTRUE(context$registration_unknown) && !isTRUE(context$exhausted) &&
             is.function(metadata$revision) && is.function(metadata$identity) &&
             all(vapply(context$sources, function(source) !is.null(source$content_key), logical(1L)))) {
         context$binding_cache <- analysis_cache(document, "s3-bindings",
-            list(metadata = metadata$identity(), revision = metadata$revision(), namespace = namespace$key),
+            list(metadata = metadata$identity(), revision = metadata$revision(), namespace = namespace$key,
+                member_metadata = s3_member_metadata_key(workspace), roxygen = roxygen_hint_mode()),
             max_bytes = 4 * 1024^2)
-        source_keys <- vapply(context$sources, `[[`, "", "content_key")
-        source_uris <- vapply(context$sources, `[[`, "", "uri")
-        registrations <- unlist(lapply(context$sources, function(source) {
+        context$binding_keys <- new.env(parent = emptyenv())
+        context$source_uris <- vapply(context$sources, `[[`, "", "uri")
+        context$source_keys <- vapply(context$sources, `[[`, "", "content_key")
+        context$hint_inheritance <- hint_package_inherits(workspace, document) ||
+            any(vapply(context$sources, function(source) isTRUE(source$hint_inheritance), logical(1L)))
+        context$registrations <- unlist(lapply(context$sources, function(source) {
             vapply(source$index$registrations, function(i) {
                 item <- source$items[[i]]
                 if (!identical(source$uri, uri) || member_before(item$end, at)) item$cache_prefix %s3_or% "" else ""
             }, "")
         }), use.names = FALSE)
-        for (i in seq_along(source_uris)) {
-            context$binding_contexts[[source_uris[[i]]]] <- digest::digest(list(
-                sources = source_uris[-i], content = source_keys[-i], imports = context$imports,
-                registrations = registrations, startup = startup_packages), algo = "xxhash64")
-        }
     }
     context
+}
+
+# The binding prefix covers its own file up to the assignment. Hash the other
+# sources in search order, once for each file actually supplying a binding.
+s3_binding_context_key <- function(context, i) {
+    uri <- context$source_uris[[i]]
+    key <- context$binding_keys[[uri]]
+    if (is.null(key)) {
+        # A donor can follow the call in its own file, beyond the ordinary
+        # binding-prefix fingerprint. Keep the full source key in that case.
+        peers <- list(sources = context$source_uris[-i], content = if (isTRUE(context$hint_inheritance)) context$source_keys else context$source_keys[-i],
+            imports = context$binding_imports, registrations = context$registrations,
+            startup = startup_packages)
+        key <- digest::digest(peers, algo = "xxhash64")
+        context$binding_keys[[uri]] <- key
+    }
+    key
 }
 
 s3_binding_context_unchanged <- function(context) {
@@ -389,6 +486,8 @@ s3_binding_context_unchanged <- function(context) {
 
 # Recover the enclosing call with its lexical scopes and following arguments.
 # The same path is used for complete source and bounded incomplete recovery.
+#' @inheritParams server-objects
+#' @noRd
 s3_call_location <- function(document, point, hover = FALSE, call = NULL) {
     if (!check_r_region(document, point)) {
         return(NULL)
@@ -410,7 +509,8 @@ s3_call_location <- function(document, point, hover = FALSE, call = NULL) {
     # callee by detect_call(), even though their keyword is a valid token.
     if (!is.character(call$token) || length(call$token) != 1L ||
             is.na(call$token) || !nzchar(call$token)) return(NULL)
-    location <- member_call_location(document, point, call, symbols = TRUE)
+    location <- call$symbol_location
+    if (is.null(location)) location <- member_call_location(document, point, call, symbols = TRUE)
     if (is.null(location) || !is.null(location$cursor$accessor)) {
         return(NULL)
     }
@@ -420,6 +520,8 @@ s3_call_location <- function(document, point, hover = FALSE, call = NULL) {
     location
 }
 
+#' @inheritParams server-objects
+#' @noRd
 s3_scoped_call <- function(document, location, context) {
     recovered <- member_recover_scope(document, location$point, location$cursor, document$parse_data$member_data)
     if (is.null(recovered)) {
@@ -431,38 +533,45 @@ s3_scoped_call <- function(document, location, context) {
         return(NULL)
     }
     node <- root
-    pipe_lhs <- NULL
+    pipe_rhs <- NULL
     scope <- context$root
     ast <- integer()
-    for (step in path) {
-        if (is.call(node) && member_name(node[[1L]]) %in% c("%>%", "%<>%", "%T>%") && step == 3L) {
+    while (length(path)) {
+        step <- path[[1L]]
+        if (step == 3L && is.call(node) && is.symbol(node[[1L]]) &&
+                member_name(node[[1L]]) %in% c("%>%", "%<>%", "%T>%")) {
             if (!is.null(s3_get_value(member_name(node[[1L]]), scope, context, source_only = TRUE))) return(NULL)
-            pipe_lhs <- node[[2L]]
+            # The placeholder is lexical throughout the RHS, but magrittr
+            # supplies an implicit first argument only to the outermost call.
+            input <- context$infer(node[[2L]], scope)
+            scope <- new.env(parent = scope)
+            assign(".", input, scope)
+            pipe_rhs <- c(ast, step)
         }
         if (member_head(node, "function")) {
             scope <- new.env(parent = scope)
-            for (name in names(node[[2L]])) assign(name, s3_unknown("formal"), scope)
-        } else if (member_head(node, "{") || is.expression(node)) {
-            children <- if (is.expression(node)) as.list(node) else as.list(node)[-1L]
-            target <- step - if (is.expression(node)) 0L else 1L
-            summary <- recovered$source$scopes[[member_source_key(ast)]]
-            selected <- if (!is.null(summary)) {
-                member_scope_slice(
-                    summary, target,
-                    member_syntax_names(children[[target]])
-                )
-            } else {
-                seq_len(target)
+            hints <- roxygen_inference_hints(node)
+            inherited <- if (isTRUE(attr(hints, "roxygen_inherits", exact = TRUE))) s3_inherited_params(hints, context)
+            for (name in names(node[[2L]])) {
+                hint <- if (is.null(inherited)) hints$params[[name]] else inherited
+                if (!is.null(hint)) s3_bind_hinted_formal(name, hint, scope, context) else assign(name, s3_unknown("formal"), scope)
             }
-            for (i in selected[selected < target]) context$infer(children[[i]], scope)
+        } else if (member_head(node, "{") || is.expression(node)) {
+            sequence <- member_cursor_sequence(node, path, ast, recovered$source,
+                narrow = TRUE, name = location$call$token, call_reads = TRUE)
+            for (i in sequence$selected[sequence$selected < sequence$target]) context$infer(sequence$children[[i]], scope)
+            node <- sequence$children[[sequence$target]]
+            ast <- c(sequence$ast_path, sequence$path[[1L]])
+            path <- sequence$path[-1L]
+            next
         }
         if (is.call(node) && step == 1L && ((member_head(node[[step]], "::") || member_head(
             node[[step]],
             ":::"
         )) && identical(member_name(node[[step]][[3L]]), recovered$sentinel))) {
             node[[1L]][[3L]] <- as.name(location$call$token)
-            if (!is.null(pipe_lhs)) node <- s3_pipe_call(pipe_lhs, node)
-            return(list(call = node, scope = scope))
+            if (identical(ast, pipe_rhs)) node <- s3_pipe_arguments(node)
+            return(list(call = node, scope = scope, root = root, path = ast, start = recovered$start, source = recovered$source))
         }
         if (is.call(node) && step == 1L && is.symbol(node[[step]]) &&
                 identical(member_name(node[[step]]), recovered$sentinel)) {
@@ -474,22 +583,29 @@ s3_scoped_call <- function(document, location, context) {
                     as.name(location$call$token)
                 ))
             }
-            if (!is.null(pipe_lhs)) node <- s3_pipe_call(pipe_lhs, node)
-            return(list(call = node, scope = scope, root = root, path = ast))
+            if (identical(ast, pipe_rhs)) node <- s3_pipe_arguments(node)
+            return(list(call = node, scope = scope, root = root, path = ast, start = recovered$start, source = recovered$source))
         }
         node <- node[[step]]
         ast <- c(ast, step)
+        path <- path[-1L]
     }
     NULL
 }
 
 s3_match_arguments <- function(formals, actuals) {
     keys <- names(formals)
-    names <- names(actuals) %s3_or% rep("", length(actuals))
-    result <- rep(NA_integer_, length(actuals))
-    used <- integer()
     dots <- match("...", keys)
     before <- if (is.na(dots)) seq_along(keys) else seq_len(dots - 1L)
+    names <- names(actuals)
+    if (!any(nzchar(names))) {
+        n <- length(actuals)
+        if (n <= length(before)) return(seq_len(n))
+        if (is.na(dots)) return(NULL)
+        return(c(before, rep.int(dots, n - length(before))))
+    }
+    result <- rep(NA_integer_, length(actuals))
+    used <- integer()
     # R matches all exact names before considering any partial names.
     exact <- which(nzchar(names) & names %in% setdiff(keys, "..."))
     for (i in exact) {
@@ -524,7 +640,10 @@ s3_match_arguments <- function(formals, actuals) {
     result
 }
 
-resolve_s3_call <- function(uri, workspace, document, point, hover = FALSE, call = NULL) {
+#' @inheritParams server-objects document
+#' @inheritParams workspace-view
+#' @noRd
+resolve_s3_call <- function(uri, workspace, document, point, hover = FALSE, call = NULL, hint_wait = NULL) {
     if (!isTRUE(lsp_settings$get("s3_dispatch")) ||
             !identical(document$version, document$parse_data$version)) {
         return(NULL)
@@ -534,7 +653,8 @@ resolve_s3_call <- function(uri, workspace, document, point, hover = FALSE, call
         return(NULL)
     }
     revision <- if (is.function(workspace$s3_metadata$revision)) workspace$s3_metadata$revision() else NULL
-    identity <- if (is.function(workspace$s3_metadata$identity)) workspace$s3_metadata$identity() else workspace$s3_metadata
+    identity <- list(s3 = if (is.function(workspace$s3_metadata$identity)) workspace$s3_metadata$identity() else workspace$s3_metadata,
+        members = s3_member_metadata_key(workspace), roxygen = roxygen_hint_mode())
     if (!identical(document$s3_identity, identity)) {
         document$s3_calls$clear()
         document$s3_identity <- identity
@@ -546,15 +666,16 @@ resolve_s3_call <- function(uri, workspace, document, point, hover = FALSE, call
         sep = ":"
     )
     cache <- document$s3_calls
-    if (!is.null(revision) && cache$has(cache_key)) {
+    if (is.null(hint_wait) && !is.null(revision) && cache$has(cache_key)) {
         return(cache$get(cache_key))
     }
     result <- NULL
     context <- NULL
-    on.exit(if (!is.null(revision) && !isTRUE(context$exhausted)) {
+    on.exit(if (is.null(hint_wait) && !is.null(revision) && !isTRUE(context$exhausted)) {
         cache$set(cache_key, result)
     }, add = TRUE)
     context <- s3_context(uri, workspace, document, c(location$point$row, location$point$col))
+    context$hint_wait <- hint_wait
     scoped <- s3_scoped_call(document, location, context)
     if (is.null(scoped)) {
         return(NULL)
@@ -583,8 +704,25 @@ resolve_s3_call <- function(uri, workspace, document, point, hover = FALSE, call
             default_scope, context$infer)
         get0(descriptor$formal, arguments, inherits = FALSE)
     }
+    hints <- roxygen_inference_hints(callee$fn)
+    if (length(supplied) && isTRUE(input$reason %in% c("field", "element", "formal", "subset_receiver", "custom_subset", "shadowed_callable",
+                "no_summary:::", "no_summary:::@", "no_summary:::slot", "no_summary:::prop")) &&
+            !identical(input_expr[[1L]], quote(expr = )) && any(vapply(context$sources, function(s) isTRUE(s$member_hints), logical(1L)))) {
+        method_call <- input$reason %in% c("no_summary:::", "shadowed_callable")
+        input <- s3_apply_type_hint(input, s3_class_member_input(input_expr[[1L]], scoped, context, method_call))
+    }
+    if (!is.null(hints)) {
+        input <- s3_apply_type_hint(input, {
+            types <- if (isTRUE(attr(hints, "roxygen_inherits", exact = TRUE))) {
+                s3_inherited_params(hints, context)(descriptor$formal)
+            } else {
+                hints$params[[descriptor$formal]]
+            }
+            if (length(types)) s3_type_hint(types, context, scope = callee$closure, source = callee$source$implementation)
+        })
+    }
     owner <- if (!is.null(callee$info)) callee$info$owner else "source"
-    method <- s3_lookup_method(descriptor$name, input$classes, scoped$scope, context, owner)
+    method <- s3_receiver_method(descriptor$name, input, scoped$scope, context, owner)
     if (is.null(method)) {
         return(NULL)
     }
@@ -610,6 +748,13 @@ resolve_s3_call <- function(uri, workspace, document, point, hover = FALSE, call
         quote_completion_name(location$call$token),
         as.call(list(as.name("function"), formals, NULL))
     )
+    description <- if (length(input$class_options)) {
+        paste0("S3 method `", method$name, "` for possible classes ",
+            paste(sprintf("`%s`", vapply(input$class_options, `[[`, "", 1L)), collapse = " or "), ".")
+    } else {
+        name <- method$name %s3_or% paste(descriptor$name, input$classes[[1L]], sep = ".")
+        sprintf("S3 method `%s` for class `%s`.", name, paste(input$classes, collapse = ", "))
+    }
     result <- list(
         signature = signature, formals = as.list(formals), argument_names = argument_names, method = method,
         generic = descriptor$name, generic_package = if (owner == "source") NULL else owner,
@@ -620,20 +765,23 @@ resolve_s3_call <- function(uri, workspace, document, point, hover = FALSE, call
         actuals = actuals, matched_parameters = names(method$formals)[method_matched],
         opening = location$call$opening, location = location, uri = uri,
         version = document$version, revision = revision, source_revision = workspace$s3_revision,
-        description = sprintf("S3 method `%s` for class `%s`.", method$name %s3_or% paste(descriptor$name,
-                input$classes[[1L]],
-                sep = "."
-            ), paste(input$classes, collapse = ", "))
+        description = description
     )
     result$method$closure <- NULL
     result$method$fn <- NULL
+    result$method$registration <- NULL
     result
 }
 
-s3_index_summary <- function(content, uri, expressions = NULL, parse_data = NULL) {
+s3_index_summary <- function(content, uri, expressions = NULL, parse_data = NULL, incomplete_lines = integer(),
+    hints = parse_data$member_data$type_hints, classes = parse_data$class_data$declarations) {
     if (!is.null(parse_data$member_data)) {
         items <- parse_data$member_data$items
+        if (isTRUE(parse_data$parse_error) || !is.null(parse_data$partial_complete_roots)) {
+            items <- items[member_complete_item_ids(parse_data)]
+        }
     } else if (!is.null(expressions)) {
+        expressions <- top_level_statements(expressions, incomplete_lines)
         refs <- attr(expressions, "srcref")
         items <- lapply(seq_along(expressions), function(i) {
             ref <- refs[[i]]
@@ -659,7 +807,16 @@ s3_index_summary <- function(content, uri, expressions = NULL, parse_data = NULL
     # An enormous factory cannot be analyzed within a request. Retain its
     # generic descriptor/formals without duplicating its body in disk indexes.
     items <- lapply(items, function(item) {
+        # The S3 view has its own history index. The member provider's
+        # function-body index belongs to the full document only.
+        item$source <- NULL
         line <- item$start[[1L]] + 1L
+        end <- item$end
+        if (line >= 1L && line <= length(content) && end[[1L]] >= 0L && end[[1L]] < length(content) &&
+                (member_head(item$expr, "<-") || member_head(item$expr, "=")) && member_head(item$expr[[3L]], "function")) {
+            item$implementation_columns <- c(code_point_to_unit(content[[line]], item$start[[2L]]),
+                code_point_to_unit(content[[end[[1L]] + 1L]], end[[2L]]))
+        }
         start <- detect_comments(content, line - 1L) + 1L
         if (start < line && line - start <= 64L) item$comments <- content[seq.int(start, line - 1L)]
         if (as.numeric(utils::object.size(item$expr)) > 65536L) {
@@ -673,25 +830,45 @@ s3_index_summary <- function(content, uri, expressions = NULL, parse_data = NULL
         }
         item
     })
-    list(uri = uri, items = items, index = s3_source_index(items),
+    inherited <- if (is.null(parse_data$member_data)) roxygen_has_inheritance(content) else
+        isTRUE(attr(parse_data$member_data$type_hints, "has_inheritance", exact = TRUE))
+    list(uri = uri, items = items, index = s3_source_index(items), hint_inheritance = inherited,
+        member_hints = s3_has_member_hints(hints, classes),
         content_key = parse_data$member_data$content_key %s3_or% digest::digest(content, algo = "xxhash64"))
 }
 
+#' @inheritParams server-objects
+#' @noRd
 s3_recover_call <- function(document, location, recovered) {
-    source <- normalize_parse_content(document$content, document$is_rmarkdown)
     start <- recovered$start
-    last <- min(length(source), location$point$row + 129L)
-    lines <- source[seq.int(start[[1L]] + 1L, last)]
+    last <- min(document$nline, location$point$row + 129L)
+    if (document$is_rmarkdown) {
+        cell <- literate_r_cell_at(document$regions, location$point$row)
+        if (is.null(cell)) return(NULL)
+        if (start[[1L]] < cell$body_start - 1L) start <- c(cell$body_start - 1L, 0L)
+        last <- min(last, cell$body_end)
+    }
+    lines <- document_cursor_lines(document, seq.int(start[[1L]] + 1L, last), location$point$row)
     offset <- location$point$row - start[[1L]] + 1L
     lines[[offset]] <- paste0(
         location$cursor$before, recovered$sentinel,
-        substring(source[[location$point$row + 1L]], location$cursor$end + 1L)
+        substring(lines[[offset]], location$cursor$end + 1L)
     )
-    lines[[1L]] <- sub("^[ \t]*;[ \t]*", "", substring(lines[[1L]], start[[2L]] + 1L))
+    original <- lines[[1L]]
+    lines[[1L]] <- sub("^[ \t]*;[ \t]*", "", substring(original, start[[2L]] + 1L))
+    first_col <- nchar(original) - nchar(lines[[1L]])
+    # Both the normal read and the closing-delimiter recovery retain hints on
+    # the same function as its original declaration.
+    hints <- document$parse_data$member_data$type_hints
+    parse_call <- if (length(hints) || length(attr(hints, "classes", exact = TRUE)) ||
+            roxygen_has_type_span(lines) || roxygen_has_inheritance(lines)) function(text) {
+        member_parse_recovered(text, NULL, start[[1L]], first_col, type_hints = hints,
+            hint_comments = document$parse_data$member_data$hint_comments)
+    } else str2expression
     for (end in seq.int(offset, length(lines))) {
         text <- lines[seq_len(end)]
         if (sum(nchar(text, type = "bytes")) > 65536L) break
-        parsed <- tryCatch(str2expression(text), error = function(e) NULL)
+        parsed <- tryCatch(parse_call(text), error = function(e) NULL)
         if (!is.null(parsed) && !is.null(member_cursor_path(parsed, recovered$sentinel, NULL))) {
             return(parsed)
         }
@@ -702,7 +879,7 @@ s3_recover_call <- function(document, location, recovered) {
         for (quote in c("", "\"", "'", "`")) {
             fixed <- text
             fixed[[length(fixed)]] <- paste0(fixed[[length(fixed)]], quote)
-            parsed <- tryCatch(str2expression(paste0(
+            parsed <- tryCatch(parse_call(paste0(
                 paste(fixed, collapse = "\n"), "\n",
                 missing_closing_delimiters(fixed)
             )), error = function(e) NULL)
@@ -714,11 +891,16 @@ s3_recover_call <- function(document, location, recovered) {
     NULL
 }
 
+s3_pipe_arguments <- function(call) {
+    args <- as.list(call)[-1L]
+    if (any(vapply(args, identical, logical(1L), quote(.)))) return(call)
+    as.call(c(list(call[[1L]], quote(.)), args))
+}
+
 s3_pipe_call <- function(lhs, call) {
     if (!is.call(call) || member_head(call, "{")) {
         return(NULL)
     }
-    direct <- any(vapply(as.list(call)[-1L], function(x) is.symbol(x) && identical(member_name(x), "."), logical(1L)))
     replace <- function(node) {
         if (is.symbol(node) && identical(member_name(node), ".")) {
             return(lhs)
@@ -726,15 +908,16 @@ s3_pipe_call <- function(lhs, call) {
         if (is.call(node)) for (i in seq_along(node)) node[i] <- list(replace(node[[i]]))
         node
     }
-    call <- replace(call)
-    if (!direct) call <- as.call(c(list(call[[1L]]), list(lhs), as.list(call)[-1L]))
-    call
+    replace(s3_pipe_arguments(call))
 }
 
 s3_catalog_ordinary_call <- function(catalog, token) {
     token %in% catalog$callables && is.null(catalog$functions[[token]]$generic)
 }
 
+#' @inheritParams server-objects document
+#' @inheritParams workspace-view
+#' @noRd
 s3_peer_packages <- function(workspace, document) {
     if (is.function(workspace$get_s3_package_imports)) {
         cached <- workspace$get_s3_package_imports(document$uri)
@@ -751,7 +934,7 @@ s3_peer_packages <- function(workspace, document) {
     for (uri in setdiff(others, document$uri)) {
         candidate <- workspace$documents$get(uri, NULL)
         if (!is.null(candidate) && identical(candidate$version, candidate$parse_data$version)) {
-            packages <- add_source(s3_source_view(candidate), packages)
+            packages <- add_source(s3_source_view(candidate, peer = TRUE), packages)
         }
     }
     index <- workspace$index
@@ -764,6 +947,9 @@ s3_peer_packages <- function(workspace, document) {
     packages
 }
 
+#' @inheritParams server-objects document
+#' @inheritParams workspace-view
+#' @noRd
 s3_call_packages <- function(workspace, document, at) {
     packages <- unique(c(workspace$startup_packages %s3_or% startup_packages, workspace$imported_packages))
     source <- s3_source_view(document)
@@ -788,6 +974,9 @@ s3_known_ordinary_call <- function(metadata, token, packages) {
     FALSE
 }
 
+#' @inheritParams server-objects document
+#' @inheritParams workspace-view
+#' @noRd
 s3_source_binding <- function(workspace, document, at, token) {
     # Navigation retains source backticks; call tokens can be unquoted.
     for (name in unique(c(token, encodeString(token, quote = "`")))) {
@@ -798,6 +987,63 @@ s3_source_binding <- function(workspace, document, at, token) {
     FALSE
 }
 
+# A direct call in a function body can use an earlier literal function in this
+# file. Inspect the accepted syntax up to the call for lexical or dynamic writes.
+# Keep ambiguous sources on the normal scope-recovery and metadata path.
+#' @inheritParams server-objects
+#' @noRd
+s3_nested_ordinary_call <- function(document, location, item_id) {
+    parsed <- document$parse_data
+    data <- parsed$member_data
+    name <- location$call$token
+    history <- data$s3$histories[[name]]
+    if (!is.null(location$call$package) || !identical(document$version, parsed$version) ||
+            isTRUE(parsed$parse_error) || isTRUE(parsed$has_line_directive) || length(history) != 1L ||
+            !identical(history[[1L]]$kind, "binding") || is.null(location$cursor$start)) return(FALSE)
+    binding <- history[[1L]]$item
+    if (binding >= item_id || item_id - binding > 64L) return(FALSE)
+    expr <- data$items[[binding]]$expr
+    if (length(expr) != 3L || !(member_head(expr, "<-") || member_head(expr, "="))) return(FALSE)
+    fn <- expr[[3L]]
+    if (!member_head(fn, "function") || !is.null(s3_generic_descriptor(fn))) return(FALSE)
+    # Opaque top-level evaluations can replace the binding between the two
+    # declarations, including from a sourced file or an assignment RHS.
+    items <- data$items[seq.int(binding + 1L, item_id)]
+    if (!catalog_declaration_file(lapply(items, `[[`, "expr"))) return(FALSE)
+    syntax <- parsed$syntax_data
+    token <- navigation_token(parsed, location$point$row + 1L, location$cursor$start + 1L, prefer_start = TRUE)
+    if (!length(token) || !token || !identical(syntax$token[[token]], "SYMBOL_FUNCTION_CALL") ||
+            !identical(syntax$text[[token]], name)) return(FALSE)
+    call <- syntax$parent_row[[syntax$parent_row[[token]]]]
+    scope <- syntax$parent_row[[call]]
+    if (scope && !syntax$function_close[[scope]]) {
+        first_child <- syntax$children[[syntax$child_start[[scope]]]]
+        if (!identical(syntax$token[[first_child]], "'{'")) return(FALSE)
+        scope <- syntax$parent_row[[scope]]
+    }
+    if (!scope || !syntax$function_close[[scope]]) return(FALSE)
+    assignment <- syntax$parent_row[[scope]]
+    if (!assignment || syntax$parent_row[[assignment]]) return(FALSE)
+    first <- syntax_token_index(syntax, syntax$line1[[scope]], syntax$col1[[scope]])
+    last <- syntax_token_index(syntax, syntax$line1[[token]], syntax$col1[[token]])
+    if (!first || !last) return(FALSE)
+    if (syntax$terminals[[last]] == token) last <- last - 1L
+    if (last < first || last - first > 1024L) return(FALSE)
+    rows <- syntax$terminals[seq.int(first, last)]
+    # A preceding bare call can itself be an alias for a reflective operation.
+    heads <- rows[syntax$token[rows] == "SYMBOL_FUNCTION_CALL"]
+    owners <- syntax$parent_row[heads]
+    if (any(syntax$child_start[owners] == syntax$child_end[owners])) return(FALSE)
+    # Reject possible references to the name, including quoted formals and
+    # replacement targets. Qualified reflection can also bind it by string.
+    labels <- reference_symbol_names(syntax$text[rows])
+    !any(labels %in% c(name, "<<-", "->>", "%<>%", "assign", "eval", "evalq", "source", "sys.source",
+            "rm", "remove", "load", "makeActiveBinding", "delayedAssign", "list2env", "do.call"))
+}
+
+#' @inheritParams server-objects document
+#' @inheritParams workspace-view
+#' @noRd
 s3_may_dispatch <- function(workspace, document, location, packages = NULL) {
     if (!is.null(location$call$package) && is.function(workspace$s3_metadata$catalog)) {
         catalog <- workspace$s3_metadata$catalog(location$call$package)
@@ -824,8 +1070,8 @@ s3_may_dispatch <- function(workspace, document, location, packages = NULL) {
     }
     if (lo <= length(data$items)) {
         item <- data$items[[lo]]
-        if (member_before(item$start, at) && !is.null(item$source)) {
-            return(TRUE)
+        if (member_before(item$start, at) && !is.null(member_item_source(document, data, lo))) {
+            return(!s3_nested_ordinary_call(document, location, lo))
         }
     }
     if (is.null(location$call$package)) {
@@ -834,16 +1080,7 @@ s3_may_dispatch <- function(workspace, document, location, packages = NULL) {
         if (position) {
             record <- history[[position]]
             expr <- data$items[[record$item]]$expr
-            rhs <- if (member_head(expr, "->")) {
-                expr[[2L]]
-            } else if (member_head(expr, "<-") || member_head(
-                expr,
-                "="
-            )) {
-                expr[[3L]]
-            } else {
-                expr
-            }
+            rhs <- if (member_head(expr, "<-") || member_head(expr, "=")) expr[[3L]] else expr
             return(!member_head(rhs, "function") || !is.null(s3_generic_descriptor(rhs)))
         }
     }
@@ -879,6 +1116,7 @@ s3_catalog <- function(context, package) {
 }
 
 #' Check existing namespaces without loading packages or preparing S3 catalogs
+#' @inheritParams server-objects
 #' @noRd
 s3_cached_callee <- function(workspace, document, location, packages) {
     if (is.null(workspace$namespaces)) return(FALSE)
@@ -893,11 +1131,25 @@ s3_cached_callee <- function(workspace, document, location, packages) {
         if (is.null(namespace)) return(FALSE)
         found <- tryCatch(namespace$exists_funct(location$call$token,
                 exported_only = location$call$accessor != ":::"), error = function(e) FALSE)
-        if (isTRUE(found)) return(TRUE)
+        if (isTRUE(found)) {
+            # Startup generics can still provide ordinary help if their
+            # catalogs failed. For a requested package being prepared, a
+            # cached generic signature must not outrun its method catalog.
+            catalog <- workspace$s3_metadata$catalog(candidate)
+            if (candidate %in% startup_packages || (!is.null(catalog) && is.null(catalog$error))) return(TRUE)
+            binding <- s3_namespace_binding(getNamespace(candidate), location$call$token, materialize = FALSE)
+            if (!identical(binding[[1L]], "value") || !is.function(binding[[2L]])) return(FALSE)
+            fn <- binding[[2L]]
+            if (is.primitive(fn)) return(TRUE)
+            syntax <- as.call(list(as.name("function"), formals(fn), body(fn)))
+            return(is.null(s3_generic_descriptor(syntax)))
+        }
     }
     FALSE
 }
 
+#' @inheritParams server-objects
+#' @noRd
 s3_member_constructor_ready <- function(workspace, document, location, packages) {
     if (!isTRUE(lsp_settings$get("member_completion")) || !member_symbol_required(workspace, document)) return(FALSE)
     metadata <- workspace$member_metadata
@@ -913,13 +1165,137 @@ s3_member_constructor_ready <- function(workspace, document, location, packages)
     !is.null(symbol$signature)
 }
 
-s3_metadata_waiting <- function(self, uri, document, point = NULL, hover = FALSE, call = NULL) {
-    if (!isTRUE(lsp_settings$get("s3_dispatch")) || is.null(self$resolve_task_manager) ||
-            !is.function(self$resolve_task_manager$has) ||
-            !self$resolve_task_manager$has(uri)) {
-        return(FALSE)
+#' @inheritParams server-objects
+#' @noRd
+s3_hint_worker_waiting <- function(workspace, document, manager, types = NULL) {
+    if (is.null(workspace$s3_hint_workers) || !workspace$s3_hint_workers$has(document$uri) || !manager$has(document$uri)) return(FALSE)
+    data <- document$parse_data$member_data
+    packages <- if (is.null(types)) roxygen_document_hint_packages(data) else roxygen_type_dependency_packages(data, types)
+    metadata <- workspace$member_metadata
+    any(vapply(packages, function(package) {
+        catalog <- if (is.function(metadata$catalog)) metadata$catalog(package) else if (is.function(metadata$get)) metadata$get(package, NULL)
+        is.null(catalog) || isTRUE(catalog$dataset_only) || !is.null(catalog$error)
+    }, logical(1L)))
+}
+
+# An inherited donor can be known to the shallow package index before its
+# document has been parsed. Promote only the source actually consulted, then
+# use the ordinary class-model worker once its parse has been accepted.
+#' @inheritParams server-objects
+#' @noRd
+s3_record_topic_wait <- function(wait, workspace, root) {
+    if (!is.null(wait) && is.function(wait$server$queue_context_reply) &&
+            is.function(workspace$index$package_topics_pending) && workspace$index$package_topics_pending(root)) {
+        wait$topic_roots <- union(wait$topic_roots, root)
     }
-    workspace <- self$get_workspace(uri)
+    invisible(NULL)
+}
+
+#' @inheritParams server-objects workspace
+#' @inheritParams optional-server-objects document
+#' @noRd
+s3_record_hint_wait <- function(wait, workspace, document, types, uri = document$uri) {
+    if (is.null(wait) || !length(uri)) return(invisible(NULL))
+    if (is.null(document)) {
+        if (!is.function(wait$server$queue_context_reply) ||
+                !is.function(workspace$index$helpers_pending)) return(invisible(NULL))
+        if (!workspace$documents$has(uri)) {
+            if (!is.function(wait$server$load_index_document)) return(invisible(NULL))
+            wait$server$load_index_document(workspace, uri)
+        }
+        indexed_uri <- index_canonical_uri(uri)
+        if (workspace$index$helpers_pending(indexed_uri)) {
+            wait$parses <- union(wait$parses, indexed_uri)
+            if (is.function(wait$server$parse_task_manager$promote)) wait$server$parse_task_manager$promote(uri)
+        }
+        document <- workspace$documents$get(uri, NULL)
+    }
+    if (!is.null(document) && s3_hint_worker_waiting(workspace, document, wait$manager, types)) {
+        wait$owners[[uri]] <- union(wait$owners[[uri]], types)
+    }
+    invisible(NULL)
+}
+
+#' @inheritParams server-objects
+#' @noRd
+hint_request_blocked <- function(wait, self, workspace, uri, document, request_id) {
+    if (length(wait$parses)) self$queue_context_reply(uri, workspace, helpers = wait$parses)
+    for (root in wait$topic_roots) {
+        self$queue_context_reply(uri, workspace, topic_root = root, request_id = request_id, version = document$version)
+    }
+    workers <- workspace$s3_hint_workers
+    caller <- if (identical(document$uri, uri)) document else workspace$documents$get(uri, NULL)
+    for (owner in setdiff(names(wait$owners), uri)) {
+        if (!is.null(request_id)) {
+            waiters <- workers$get(owner)
+            waiters[[request_id_key(request_id)]] <- list(uri = uri, version = document$version, types = wait$owners[[owner]])
+            workers$set(owner, waiters)
+            caller$s3_hint_subscriber <- TRUE
+        }
+        if (is.function(wait$manager$promote)) wait$manager$promote(owner)
+    }
+    length(wait$owners) > 0L || length(wait$parses) > 0L || length(wait$topic_roots) > 0L
+}
+
+#' @inheritParams server-objects document
+#' @inheritParams workspace-view
+#' @noRd
+hint_package_inherits <- function(workspace, document) {
+    if (!roxygen_type_hints_enabled()) return(FALSE)
+    isTRUE(attr(document$parse_data$member_data$type_hints, "has_inheritance", exact = TRUE)) ||
+        (is.function(workspace$index$package_has_hint_inheritance) && workspace$index$package_has_hint_inheritance(document$uri))
+}
+
+#' @inheritParams server-objects
+#' @noRd
+hint_package_cold <- function(self, workspace, document) {
+    index <- workspace$index
+    if (!isTRUE(index$enabled) || !is.function(index$package_root_for_uri)) return(FALSE)
+    root <- index$package_root_for_uri(document$uri)
+    if (is.null(root)) return(FALSE)
+    if (is.function(index$package_topics_pending) && index$package_topics_pending(root)) return(TRUE)
+    if (is.function(self$parse_task_manager$has_work) && self$parse_task_manager$has_work()) return(TRUE)
+    if (!is.function(self$load_index_document) || !is.function(index$package_source_uris)) return(FALSE)
+    revision <- c(index$revision, index$topology_revision, workspace$s3_revision, workspace$documents$size())
+    cache <- analysis_cache(workspace, "cold-hint-sources", revision, max_bytes = 64 * 1024L)
+    found <- analysis_cache_get(cache, root)
+    if (found$hit) return(found$value)
+    missing <- setdiff(index$package_source_uris(root), workspace$documents$keys())
+    cold <- any(vapply(missing, function(uri) isTRUE(index$summaries$get(uri, NULL)$has_type_hints), logical(1L)))
+    analysis_cache_set(cache, root, cold)
+    cold
+}
+
+#' @inheritParams server-objects
+#' @noRd
+s3_metadata_waiting <- function(self, uri, document, point = NULL, hover = FALSE, call = NULL, request_id = NULL) {
+    if (!isTRUE(lsp_settings$get("s3_dispatch"))) return(FALSE)
+    resolve_pending <- is.function(self$resolve_task_manager$has) && self$resolve_task_manager$has(uri)
+    manager <- self$member_task_manager %s3_or% self$resolve_task_manager
+    package_source <- !is.null(document$parse_data$member_data$document_package)
+    if (!resolve_pending && (!is.function(manager$has) || (!package_source && is.function(manager$has_work) && !manager$has_work()))) return(FALSE)
+    workspace <- if (is.function(self$get_workspace)) self$get_workspace(uri)
+    workers <- workspace$s3_hint_workers
+    active <- !is.null(workers) && workers$size() && is.function(manager$has) && roxygen_type_hints_enabled()
+    cold <- package_source && !is.null(point) && hint_package_inherits(workspace, document) && hint_package_cold(self, workspace, document)
+    if (active || cold) {
+        caller <- if (identical(document$uri, uri)) document else workspace$documents$get(uri, NULL)
+        if (!is.null(request_id) && isTRUE(caller$s3_hint_subscriber)) {
+            s3_forget_hint_waiters(workspace, uri, request_id, caller)
+        }
+        if (is.null(point)) {
+            if (s3_hint_worker_waiting(workspace, document, manager)) return(TRUE)
+        } else if (cold || workers$has(uri) || any(workers$keys() %in% workspace_document_uris(workspace, uri))) {
+            # Resolve in the caller's scope and inspect only the class models
+            # actually read. Other queued documents do not enter this search.
+            wait <- new.env(parent = emptyenv())
+            wait$manager <- manager
+            wait$server <- self
+            resolve_s3_call(uri, workspace, document, point, hover, call, hint_wait = wait)
+            if (hint_request_blocked(wait, self, workspace, uri, document, request_id)) return(TRUE)
+        }
+    }
+    if (!resolve_pending) return(FALSE)
     packages <- character()
     if (!is.null(point)) {
         location <- s3_call_location(document, point, hover, call)
@@ -943,7 +1319,7 @@ s3_metadata_waiting <- function(self, uri, document, point = NULL, hover = FALSE
         if (!s3_may_dispatch(workspace, document, location, packages)) {
             history <- document$parse_data$member_data$s3$histories[[location$call$token]]
             if (is.null(package) && member_history_position(history, c(point$row, point$col))) return(FALSE)
-            if (s3_known_ordinary_call(workspace$s3_metadata, location$call$token, packages)) return(FALSE)
+            if (is.null(package) && s3_known_ordinary_call(workspace$s3_metadata, location$call$token, packages)) return(FALSE)
             # Unknown calls may belong to a generic in the package currently
             # being resolved. Preserve the wait until its catalog arrives.
         }
@@ -955,11 +1331,13 @@ s3_metadata_waiting <- function(self, uri, document, point = NULL, hover = FALSE
     }, logical(1L)))
 }
 
-s3_queue_ready <- function(self, uri) {
+#' @inheritParams server-objects
+#' @noRd
+s3_queue_ready_document <- function(self, workspace, uri) {
     if (is.null(self$pending_replies) || !is.function(self$pending_replies$get)) {
         return(invisible(NULL))
     }
-    document <- self$get_workspace(uri)$documents$get(uri, NULL)
+    document <- workspace$documents$get(uri, NULL)
     if (is.null(document)) {
         return(invisible(NULL))
     }
@@ -968,6 +1346,88 @@ s3_queue_ready <- function(self, uri) {
     } else {
         drain_pending_replies(self, uri, document$version)
     }
+}
+
+#' @inheritParams server-objects workspace
+#' @param document Object carrying the subscriber flag for `uri`, when available.
+#' @noRd
+s3_forget_hint_waiters <- function(workspace, uri, request_id = NULL, document = workspace$documents$get(uri, NULL)) {
+    workers <- workspace$s3_hint_workers
+    removed <- character()
+    if (is.null(workers) || !workers$size() || !isTRUE(document$s3_hint_subscriber)) return(invisible(removed))
+    retained <- FALSE
+    for (owner in workers$keys()) {
+        waiters <- workers$get(owner)
+        keys <- if (is.null(request_id)) names(waiters) else request_id_key(request_id)
+        for (key in keys) {
+            if (identical(waiters[[key]]$uri, uri)) {
+                waiters[[key]] <- NULL
+                removed <- union(removed, key)
+            }
+        }
+        if (length(waiters) != length(workers$get(owner))) workers$set(owner, waiters)
+        retained <- retained || any(vapply(waiters, function(waiter) identical(waiter$uri, uri), logical(1L)))
+    }
+    document$s3_hint_subscriber <- retained
+    invisible(removed)
+}
+
+s3_pending_hint_request <- function(self, uri, keys, version) {
+    if (!length(keys) || is.null(self$pending_replies)) return(FALSE)
+    queues <- self$pending_replies$get(uri, NULL)
+    any(vapply(queues, function(queue) {
+        queue$size() && any(vapply(queue$as_list(), function(item) {
+            identical(item$version, version) && request_id_key(item$id) %in% keys
+        }, logical(1L)))
+    }, logical(1L)))
+}
+
+#' @inheritParams server-objects
+#' @noRd
+s3_wake_hint_dependents <- function(self, workspace, uri, forget = FALSE, recheck = FALSE) {
+    workers <- workspace$s3_hint_workers
+    if (is.null(workers) || !workers$has(uri)) return(invisible(NULL))
+    waiters <- workers$get(uri)
+    manager <- self$member_task_manager %s3_or% self$resolve_task_manager
+    document <- workspace$documents$get(uri, NULL)
+    finished <- forget || is.null(document) || !is.function(manager$has) || !s3_hint_worker_waiting(workspace, document, manager)
+    ready <- character()
+    for (key in names(waiters)) {
+        waiter <- waiters[[key]]
+        # A completion or cancellation can supersede the original request
+        # while another provider for this URI remains queued.
+        if (s3_pending_hint_request(self, waiter$uri, key, waiter$version)) {
+            if (!finished && !recheck && s3_hint_worker_waiting(workspace, document, manager, waiter$types)) next
+            ready <- union(ready, waiter$uri)
+        }
+        waiters[[key]] <- NULL
+    }
+    if (finished) {
+        workers$remove(uri)
+        if (!is.null(document)) document$s3_hint_worker <- FALSE
+    } else {
+        workers$set(uri, waiters)
+    }
+    for (caller in ready) s3_queue_ready_document(self, workspace, caller)
+    invisible(NULL)
+}
+
+s3_queue_ready <- function(self, uri) {
+    if (!is.function(self$get_workspace)) return(invisible(NULL))
+    workspace <- self$get_workspace(uri)
+    s3_wake_hint_dependents(self, workspace, uri)
+    s3_queue_ready_document(self, workspace, uri)
+}
+
+#' @inheritParams server-objects workspace
+#' @param document Object carrying the removed document's hint-worker state, when available.
+#' @noRd
+s3_release_hint_document <- function(self, workspace, uri, document) {
+    if (is.null(workspace$s3_hint_workers) || !workspace$s3_hint_workers$size()) return(invisible(NULL))
+    s3_forget_hint_waiters(workspace, uri, document = document)
+    s3_wake_hint_dependents(self, workspace, uri, forget = TRUE)
+    if (!is.null(document)) document$s3_hint_worker <- FALSE
+    invisible(NULL)
 }
 
 s3_namespace_snapshot <- function(root, owner = NULL) {
@@ -1000,6 +1460,8 @@ s3_namespace_snapshot <- function(root, owner = NULL) {
 
 s3_namespace_source <- function(root) s3_namespace_snapshot(root)$records
 
+#' @inheritParams optional-workspace-view
+#' @noRd
 s3_package_root <- function(workspace, uri) {
     root <- if (!is.null(workspace$index) && isTRUE(workspace$index$enabled)) {
         workspace$index$package_root_for_uri(uri)
@@ -1008,6 +1470,8 @@ s3_package_root <- function(workspace, uri) {
     root
 }
 
+#' @inheritParams optional-workspace-view
+#' @noRd
 s3_namespace_generation <- function(workspace, uri) {
     root <- s3_package_root(workspace, uri)
     if (is.null(root)) return("")

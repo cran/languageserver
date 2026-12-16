@@ -14,8 +14,8 @@ member_base_intrinsics <- c(
     "|", "!", "==", "!=", ">", "<", ">=", "<=", "&&", "||"
 )
 
-member_binding <- function(env, name, materialize = FALSE) {
-    .Call("member_binding_c", env, name, materialize, PACKAGE = "languageserver")
+member_binding <- function(env, name, materialize = FALSE, inspect = FALSE) {
+    .Call("member_binding_c", env, name, materialize, inspect, PACKAGE = "languageserver")
 }
 
 # Packages installed with keep.source carry source references on every `{`
@@ -104,17 +104,45 @@ member_list_storage <- function(value) {
 
 # Internal subset generics use the registered method table in base. Read
 # identities only in the worker; request handlers never look up runtime methods.
+member_s7_registered_accessor <- function(table, key) {
+    registered <- member_binding(table, key, inspect = TRUE)
+    if (!identical(registered[[1L]], "deferred")) return(registered)
+    # Base registers namespace methods lazily via assignWrapped(). Inspect
+    # its lookup and captured arguments without evaluating the promise.
+    origin <- registered[[2L]]
+    scope <- origin[[2L]]
+    if (!identical(origin[[1L]], quote(get(method, envir = home))) ||
+            !is.environment(scope) || !identical(topenv(scope), .BaseNamespaceEnv)) return(registered)
+    lookup <- scope
+    while (!identical(lookup, .BaseNamespaceEnv)) {
+        if (exists("get", lookup, inherits = FALSE)) return(registered)
+        lookup <- parent.env(lookup)
+    }
+    method <- member_binding(scope, "method")
+    if (!identical(method[[1L]], "value") || !is.character(method[[2L]]) || is.object(method[[2L]]) ||
+            length(method[[2L]]) != 1L || !identical(method[[2L]][[1L]], key) ||
+            !identical(member_binding(scope, "home"), list("value", asNamespace("S7")))) return(registered)
+    member_binding(asNamespace("S7"), key, materialize = TRUE)
+}
+
 member_subset_registry <- function(ns, package) {
     record <- member_binding(asNamespace("base"), ".__S3MethodsTable__.")
     if (!identical(record[[1L]], "value") || !is.environment(record[[2L]])) {
         return(list(methods = character(), complete = FALSE))
     }
     table <- record[[2L]]
-    keys <- package_metadata_sort(ls(table, all.names = TRUE, sorted = FALSE))
-    keys <- keys[startsWith(keys, "[.") | startsWith(keys, "[[.")]
+    keys <- ls(table, all.names = TRUE, sorted = FALSE)
+    keys <- keys[startsWith(keys, "[.") | startsWith(keys, "[[.") | startsWith(keys, "[[<-.") |
+            startsWith(keys, "$.") | startsWith(keys, "$<-.")]
     if (length(keys) > 5000L) return(list(methods = character(), complete = FALSE))
-    methods <- stats::setNames(vapply(keys, function(key) {
-        registered <- member_binding(table, key)
+    keys <- package_metadata_sort(keys)
+    # A competing accessor's name is enough to rule out default S7 environment
+    # access. Inspect identities only for subset reads and the S7 delegation.
+    methods <- stats::setNames(rep.int("opaque", length(keys)), keys)
+    inspect <- startsWith(keys, "[.") | startsWith(keys, "[[.") | endsWith(keys, ".S7_object")
+    s7_accessors <- if ("S7" %in% loadedNamespaces()) c("$.S7_object", "$<-.S7_object", "[[.S7_object", "[[<-.S7_object")
+    methods[inspect] <- vapply(keys[inspect], function(key) {
+        registered <- if (key %in% s7_accessors) member_s7_registered_accessor(table, key) else member_binding(table, key)
         if (!identical(registered[[1L]], "value") || typeof(registered[[2L]]) != "closure") return("opaque")
         fn <- registered[[2L]]
         if (key %in% c("[.data.frame", "[[.data.frame")) {
@@ -133,7 +161,7 @@ member_subset_registry <- function(ns, package) {
             if (!identical(original[[1L]], "value") || !identical(original[[2L]], fn)) return("opaque")
         }
         paste0("namespace:", provider, ":", digest::digest(member_function_syntax(fn), algo = "xxhash64"))
-    }, character(1L)), keys)
+    }, character(1L))
     list(methods = methods, complete = TRUE)
 }
 
@@ -305,7 +333,10 @@ member_snapshot <- function(env, max_depth = 4L, max_bindings = 5000L, s7_modes 
                 stored <- attr(value, storage, exact = TRUE)
                 if (!is.null(stored)) slots[name] <- list(describe(stored, depth + 1L))
             }
-            return(list(kind = "s7_instance", descriptor = descriptor, slots = slots))
+            return(list(kind = "s7_instance", descriptor = descriptor, slots = slots,
+                signature = if (typeof(value) == "closure" && "S7_generic" %in% attr(value, "class", exact = TRUE)) {
+                    member_s7_function(formals(value))
+                }))
         }
         descriptor <- member_s7_runtime_descriptor(value, modes = s7_modes)
         if (!is.null(descriptor)) return(list(kind = "s7", descriptor = descriptor))
@@ -498,6 +529,10 @@ member_snapshot_shape <- function(snapshot, package = "") {
         if (identical(record$kind, "s7_instance")) {
             value <- member_s7_shape(record$descriptor)
             for (name in names(record$slots)) value$slots[name] <- list(decode(record$slots[[name]], trail))
+            if (!is.null(record$signature)) {
+                value$function_expr <- record$signature
+                value$s7_dispatch_args <- value$slots$dispatch_args$literal
+            }
             return(value)
         }
         if (identical(record$kind, "s7")) {
@@ -534,7 +569,7 @@ member_snapshot_shape <- function(snapshot, package = "") {
 member_source_input <- function(root) {
     definitions <- locations <- expressions <- list()
     for (path in package_metadata_sort(list.files(file.path(root, "R"), "\\.[Rr]$", full.names = TRUE))) {
-        code <- parse(path, keep.source = FALSE)
+        code <- top_level_statements(parse(path, keep.source = FALSE))
         expressions[[length(expressions) + 1L]] <- code
         for (expr in code) {
             if (!member_head(expr, "<-") || length(expr) != 3L) next
@@ -614,6 +649,24 @@ member_public_roots <- function(index, input) {
     c(roots, lazy)
 }
 
+member_s7_namespace_root <- function(value, modes, ns, name, package) {
+    descriptor <- member_s7_runtime_descriptor(value, modes = modes)
+    if (!is.null(descriptor)) {
+        return(if (identical(descriptor$kind, "class")) member_s7_generator(descriptor) else
+                member_s7_value(type = "S7_descriptor", s7_descriptor = descriptor))
+    }
+    if (!"S7_object" %in% attr(value, "class", exact = TRUE)) return(NULL)
+    if (is.null(member_s7_instance_descriptor(value, modes))) return(NULL)
+    holder <- new.env(parent = emptyenv())
+    holder$object <- value
+    shape <- member_snapshot_shape(member_snapshot(holder, s7_modes = modes, lookup_scope = ns))$fields$object
+    if (!is.null(shape$s7_dispatch_args)) {
+        shape$function_key <- name
+        shape$metadata <- package
+    }
+    shape
+}
+
 member_namespace_input <- function(
     ns, package = unname(getNamespaceName(ns)),
     exports = getNamespaceExports(ns), lazydata = member_namespace_lazydata(ns),
@@ -630,7 +683,7 @@ member_namespace_input <- function(
         character()
     }
     if (length(nms) + length(lazy_names) > 10000L) stop("Namespace exceeds metadata budget")
-    definitions <- snapshots <- registries <- links <- descriptors <- s4_classes <- s4_roots <- s4_objects <- list()
+    definitions <- locations <- snapshots <- registries <- links <- descriptors <- s4_classes <- s4_roots <- s4_objects <- list()
     generic_external <- character()
     s7_roots <- list()
     s7_modes <- member_s7_capabilities()
@@ -639,26 +692,16 @@ member_namespace_input <- function(
         record <- member_binding(ns, name, materialize = TRUE)
         value <- record[[2L]]
         if (!identical(record[[1L]], "value")) next
-        descriptor <- member_s7_runtime_descriptor(value, modes = s7_modes)
-        if (!is.null(descriptor)) {
-            s7_roots[name] <- list(if (identical(descriptor$kind, "class")) {
-                member_s7_generator(descriptor)
-            } else {
-                member_s7_value(type = "S7_descriptor", s7_descriptor = descriptor)
-            })
-        } else if ("S7_object" %in% attr(value, "class", exact = TRUE)) {
-            descriptor <- member_s7_instance_descriptor(value, s7_modes)
-            if (!is.null(descriptor)) {
-                holder <- new.env(parent = emptyenv())
-                holder$object <- value
-                s7_roots[name] <- list(member_snapshot_shape(member_snapshot(
-                    holder, s7_modes = s7_modes, lookup_scope = ns
-                ))$fields$object)
+        root <- member_s7_namespace_root(value, s7_modes, ns, name, package)
+        if (!is.null(root)) {
+            s7_roots[name] <- list(root)
+            if (identical(package, "S7") && is.null(s7_modes$generic_class) && !is.null(root$s7_dispatch_args)) {
+                s7_modes$generic_class <- root$s7_descriptor
             }
         }
         if (isS4(value) && any(c("classRepresentation", "ClassUnionRepresentation") %in%
                     attr(value, "class", exact = TRUE))) {
-            descriptor <- member_s4_runtime_descriptor(value)
+            descriptor <- member_s4_runtime_descriptor(value, dispatch = TRUE)
             if (!is.null(descriptor)) s4_classes[descriptor$name] <- list(descriptor)
             next
         }
@@ -690,6 +733,7 @@ member_namespace_input <- function(
                 }
             }
             definitions[name] <- list(member_function_syntax(value))
+            locations[[name]] <- member_function_origin(value)
             functions[name] <- list(value)
         } else if (is.environment(value) || typeof(value) %in% c("list", "pairlist") || isS4(value)) {
             values[name] <- list(value)
@@ -746,6 +790,7 @@ member_namespace_input <- function(
             if (!identical(record[[1L]], "value") || typeof(fn) != "closure") next
             if (is.null(function_match)) function_match <- member_function_identity_index(functions)
             key <- function_match(fn)
+            named_method <- !is.null(key)
             if (is.null(key)) key <- paste(name, field, sep = "$")
             stub_fn <- (is.environment(value) && "R6ClassGenerator" %in% attr(value, "class", exact = TRUE) &&
                     member_r6_generated_clone(fn, value)) ||
@@ -753,6 +798,16 @@ member_namespace_input <- function(
                         isTRUE(fields[[field]]$r6_bound) && member_r6_generated_clone(fn))
             fn_syntax <- member_function_syntax(if (stub_fn) member_r6_clone_stub() else fn)
             definitions[key] <- list(fn_syntax)
+            if (!stub_fn && is.null(locations[[key]])) {
+                origin <- member_function_origin(fn)
+                # TRUE identifies a complete namespace function captured by identity.
+                # Registry paths and synthetic delegation keys cannot overwrite a
+                # syntactic namespace name in the shared definitions table.
+                if (is.null(origin) && named_method && identical(make.names(key), key)) origin <- TRUE
+                locations[[key]] <- origin
+            } else if (stub_fn && isTRUE(locations[[key]])) {
+                locations[[key]] <- NULL
+            }
             # A static factory may also be addressed by its environment path.
             definitions[paste(name, field, sep = "$")] <- list(as.name(key))
             if (identical(key, paste(name, field, sep = "$"))) definitions[key] <- list(fn_syntax)
@@ -809,7 +864,7 @@ member_namespace_input <- function(
         }
     }
     list(
-        definitions = definitions, locations = list(), expressions = list(),
+        definitions = definitions, locations = locations, expressions = list(),
         exports = union(namespace_exports, union(lazy_names, names(targets)[targets %in% names(lazy_roots)])),
         namespace_exports = namespace_exports, namespace_export_targets = targets,
         namespace_lazydata_blocked = blocked,
@@ -825,6 +880,8 @@ member_namespace_input <- function(
     )
 }
 
+member_snapshot_max_bytes <- 32 * 1024^2
+
 member_index_freeze <- function(index) {
     value <- as.list(index)
     value$cache <- NULL
@@ -835,10 +892,20 @@ member_index_freeze <- function(index) {
         any(vapply(value$package_roots, function(root) !is.null(root$r6_class), logical(1L)))
     value$symbol_scope <- value$class_scope ||
         any(vapply(value$definitions, function(expr) any(member_syntax_names(expr) %in% member_s7_intrinsics), logical(1L))) ||
-        any(vapply(value$package_roots, function(root) !is.null(root$s7_generator), logical(1L)))
+        any(vapply(value$package_roots, function(root) !is.null(root$s7_generator) || !is.null(root$s7_dispatch_args), logical(1L)))
     value$generation <- digest::digest(value, algo = "sha256")
     value$schema <- 1L
-    if (as.numeric(utils::object.size(value)) > 32 * 1024^2) stop("Namespace exceeds snapshot budget")
+    if (as.numeric(utils::object.size(value)) > member_snapshot_max_bytes) {
+        paths <- names(value$s4_classes)[vapply(value$s4_classes, function(class) !is.null(class$dispatch_path), logical(1L))]
+        if (!length(paths)) stop("Namespace exceeds snapshot budget")
+        # A namespace that previously fit must retain its roots and members.
+        # Optional S3 ancestry can be omitted independently of its S4 slots.
+        for (name in paths) value$s4_classes[[name]]$dispatch_path <- NULL
+        if (as.numeric(utils::object.size(value)) > member_snapshot_max_bytes) stop("Namespace exceeds snapshot budget")
+        value$generation <- value$schema <- NULL
+        value$generation <- digest::digest(value, algo = "sha256")
+        value$schema <- 1L
+    }
     value
 }
 
@@ -1014,7 +1081,55 @@ member_prepare_r6_roots <- function(index, input, ns) {
     invisible(index)
 }
 
-member_prepare_package <- function(package, lib_paths = .libPaths(), context = NULL, identity = NULL) {
+# A package over the full metadata budget can still publish a small set of
+# classes. The frozen index holds a root by local, exported and qualified
+# name, so reserve only a fraction of its 32 MiB limit for these shapes.
+member_public_s7_input <- function(input, ns, known = NULL, max_bytes = 4 * 1024^2) {
+    if (!length(input$s7_capabilities)) return(input)
+    targets <- input$namespace_export_targets
+    candidates <- sort(unique(unname(targets)), method = "radix")
+    if (!is.null(known)) candidates <- intersect(candidates, names(known))
+    for (name in utils::head(candidates, 10000L)) {
+        root <- if (!is.null(known)) {
+            known[[name]]
+        } else {
+            # If normal collection stopped before reading the namespace, use
+            # only values already materialized by the package.
+            record <- member_binding(ns, name)
+            if (!identical(record[[1L]], "value") || !is.object(record[[2L]])) next
+            member_s7_namespace_root(record[[2L]], input$s7_capabilities, ns, name, input$package)
+        }
+        if (is.null(root) || identical(root$s7_descriptor$kind, "s4")) next
+        bytes <- as.numeric(utils::object.size(root))
+        if (bytes > max_bytes) next
+        input$s7_roots[name] <- list(root)
+        max_bytes <- max_bytes - bytes
+    }
+    input$namespace_exports <- names(targets)[targets %in% names(input$s7_roots)]
+    input$exports <- union(input$exports, input$namespace_exports)
+    input$s7_dependencies <- member_s7_dependencies(input$s7_roots, input$package, input$s7_capabilities)
+    input
+}
+
+# A bounded namespace result is final for this installation when the worker
+# successfully froze its public S7 exports. A startup or dataset-only fallback
+# still has no such evidence and can be upgraded on the next request.
+member_bounded_s7_snapshot <- function(catalog, packages = NULL) {
+    exports <- catalog$bounded_s7_exports
+    if (!isTRUE(catalog$dataset_only) || !isTRUE(catalog$namespace_attempted) || !is.null(catalog$error) ||
+            is.null(catalog$identity) || !length(exports) || !all(exports %in% names(catalog$roots)) ||
+            !isTRUE(grepl("^Namespace exceeds .* budget$", catalog$preparation_error))) return(FALSE)
+    # External class snapshots can come from a suggested package loaded by a
+    # hook. Reuse them only if its installation participates in the key.
+    dependencies <- setdiff(c(names(catalog$s7_dependencies), names(catalog$s4_dependencies)), catalog$package)
+    if (!length(dependencies)) return(TRUE)
+    if (is.null(packages) && is.list(catalog$identity$context)) {
+        packages <- vapply(catalog$identity$context$packages, `[[`, character(1L), "package")
+    }
+    all(dependencies %in% packages)
+}
+
+member_prepare_package <- function(package, lib_paths = .libPaths(), context = NULL, identity = NULL, observed = NULL) {
     .libPaths(lib_paths)
     ns <- asNamespace(package)
     if (is.null(identity)) identity <- package_metadata_live_identity(package, lib_paths, context)
@@ -1022,7 +1137,11 @@ member_prepare_package <- function(package, lib_paths = .libPaths(), context = N
     cached <- package_metadata_cache_read(cache_path, identity, function(value) {
         identical(value$identity, identity) && !is.null(member_index_thaw(value))
     })
-    if (!is.null(cached)) return(cached)
+    if (!is.null(cached)) {
+        if (!is.null(observed)) observed$disk_hits <- c(observed$disk_hits, package)
+        return(cached)
+    }
+    if (!is.null(observed)) observed$preparations <- c(observed$preparations, package)
     prepare <- function(input, preparation_error = NULL) {
         index <- member_package_index(input)
         member_prepare_r6_roots(index, input, ns)
@@ -1033,19 +1152,38 @@ member_prepare_package <- function(package, lib_paths = .libPaths(), context = N
             index$dataset_only <- TRUE
             index$namespace_attempted <- TRUE
             index$preparation_error <- preparation_error
+            if (length(input$s7_roots)) {
+                index$bounded_s7_exports <- intersect(input$namespace_exports, names(index$roots))
+            }
         }
         index$identity <- identity
         member_index_freeze(index)
     }
-    snapshot <- tryCatch(prepare(member_namespace_input(ns)), error = function(e) {
+    input <- NULL
+    snapshot <- tryCatch({
+        input <- member_namespace_input(ns)
+        prepare(input)
+    }, error = function(e) {
         message <- conditionMessage(e)
+        if (!grepl("^Namespace exceeds .* budget$", message)) stop(e)
         lazydata <- member_namespace_lazydata(ns)
-        if (!grepl("^Namespace exceeds .* budget$", message) || !is.environment(lazydata) ||
-                !length(ls(lazydata, all.names = TRUE))) stop(e)
-        # A large normal namespace must not hide its lightweight public data.
-        prepare(member_namespace_input(ns, lazydata = lazydata, lazydata_only = TRUE), message)
+        data <- member_namespace_input(ns, lazydata = lazydata, lazydata_only = TRUE)
+        public <- member_public_s7_input(data, ns, input$s7_roots)
+        if (length(public$s7_roots)) {
+            # Very large datasets or external dependencies can use the remaining
+            # budget. Preserve the established dataset fallback in that case.
+            result <- tryCatch(prepare(public, message), error = function(err) {
+                if (!grepl("^Namespace exceeds .* budget$", conditionMessage(err))) stop(err)
+                NULL
+            })
+            if (!is.null(result)) return(result)
+        }
+        if (!length(data$lazydata_roots)) stop(e)
+        prepare(data, message)
     })
-    package_metadata_cache_write(cache_path, identity, snapshot)
+    if (!length(snapshot$bounded_s7_exports) || member_bounded_s7_snapshot(snapshot)) {
+        package_metadata_cache_write(cache_path, identity, snapshot)
+    }
     snapshot
 }
 
@@ -1163,12 +1301,13 @@ member_prepare_startup_data <- function(
 }
 
 member_resolve_packages <- function(pkgs, lib_paths, prepare = TRUE, namespace_packages = character(), prepare_s3 = TRUE,
-    known_members = list(), cache_dir = package_metadata_cache_root()) {
+    known_members = list(), cache_dir = package_metadata_cache_root(), member_packages = NULL, report_cache = FALSE) {
     .libPaths(lib_paths)
     previous <- options(languageserver.package_cache_dir = cache_dir)
     on.exit(options(previous), add = TRUE)
     packages <- resolve_attached_packages(pkgs)
     snapshots <- list()
+    observed <- if (report_cache) new.env(parent = emptyenv())
     if (isTRUE(prepare)) {
         context_packages <- package_metadata_sort(unique(c(packages, namespace_packages)))
         # All requested namespaces must register their methods before any
@@ -1177,10 +1316,15 @@ member_resolve_packages <- function(pkgs, lib_paths, prepare = TRUE, namespace_p
         member_s7_capabilities()
         if ("S7" %in% loadedNamespaces()) context_packages <- package_metadata_sort(union(context_packages, "S7"))
         context <- package_metadata_context(context_packages)
-        for (package in unique(c(setdiff(packages, startup_packages), namespace_packages))) {
+        required <- unique(c(setdiff(packages, startup_packages), namespace_packages))
+        if (!is.null(member_packages)) required <- intersect(required, member_packages)
+        for (package in required) {
             identity <- tryCatch(package_metadata_live_identity(package, lib_paths, context), error = function(e) NULL)
-            if (isTRUE(context$cacheable) && !is.null(identity) && identical(known_members[[package]], identity)) next
-            snapshots[package] <- list(tryCatch(member_prepare_package(package, lib_paths, context, identity),
+            if (isTRUE(context$cacheable) && !is.null(identity) && identical(known_members[[package]], identity)) {
+                if (report_cache) observed$already_current <- c(observed$already_current, package)
+                next
+            }
+            snapshots[package] <- list(tryCatch(member_prepare_package(package, lib_paths, context, identity, observed = observed),
                 error = function(e) {
                     list(
                         schema = 1L, roots = list(), namespace_roots = list(),
@@ -1190,10 +1334,28 @@ member_resolve_packages <- function(pkgs, lib_paths, prepare = TRUE, namespace_p
             ))
         }
     }
-    list(
-        packages = packages, members = snapshots,
+    result <- list(
+        packages = packages, members = snapshots, attachment_exclusions = member_attachment_exclusions(pkgs, packages),
         s3 = if (isTRUE(prepare_s3)) s3_prepare_packages(unique(c(packages, namespace_packages))) else NULL,
         requested = list(packages = normalize_package_request(pkgs),
             namespace_packages = normalize_package_request(unique(namespace_packages)))
     )
+    if (report_cache) {
+        result$cache_observations <- list(disk_hits = as.character(observed$disk_hits),
+            preparations = as.character(observed$preparations), already_current = as.character(observed$already_current))
+    }
+    result
+}
+
+# Hooks may exclude another package's exports on attachment. Keep the
+# observed rules with the document; :: and NAMESPACE still see the exports.
+member_attachment_exclusions <- function(pkgs, attached) {
+    exclusions <- NULL
+    if ("S7" %in% attached) {
+        for (pkg in intersect(pkgs, attached)) {
+            excluded <- base::conflictRules(pkg)$exclude
+            if (length(excluded)) exclusions[[pkg]] <- excluded
+        }
+    }
+    exclusions
 }
